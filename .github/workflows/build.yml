@@ -1,4 +1,4 @@
-name: Build JARVIS Team Firmware
+name: Build JARVIS v4.0 GENESIS
 
 on:
   push:
@@ -6,119 +6,117 @@ on:
   workflow_dispatch:
 
 jobs:
-  # ─── JARVIS PRIME — T-Display S3 ──────────────────────────
+  # ═══════════════════════════════════════════════
+  #  JARVIS PRIME — T-Display S3 (ESP32-S3)
+  # ═══════════════════════════════════════════════
   build-prime:
-    name: Build JARVIS PRIME (T-Display)
     runs-on: ubuntu-latest
-
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Setup Arduino CLI
-      uses: arduino/setup-arduino-cli@v2
+      - name: Install Arduino CLI
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
 
-    - name: Install ESP32 platform
-      run: |
-        arduino-cli config init
-        arduino-cli config add board_manager.additional_urls \
-          https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
-        arduino-cli core update-index
-        arduino-cli core install esp32:esp32@3.3.13
+      - name: Configure Arduino CLI
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
 
-    - name: Install PRIME libraries
-      run: |
-        arduino-cli lib install "NimBLE-Arduino"@2.6.0
-        arduino-cli lib install "ArduinoJson"@7.3.1
-        arduino-cli lib install "GFX Library for Arduino"
+      - name: Install ESP32 platform
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
 
-    - name: Inject API key from secret
-      env:
-        GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-      run: |
-        # استبدل DEFAULT_GEMINI_KEY في الكود بالمفتاح من GitHub Secrets
-        if [ -n "$GEMINI_KEY" ]; then
-          sed -i "s|#define DEFAULT_GEMINI_KEY \".*\"|#define DEFAULT_GEMINI_KEY \"${GEMINI_KEY}\"|g" Jarvis.ino
-          echo "✅ API key injected from secret"
-        else
-          echo "⚠️  No GEMINI_KEY secret — using hardcoded fallback"
-        fi
+      - name: Install libraries (PRIME)
+        run: |
+          arduino-cli lib install "Arduino_GFX_Library"
+          arduino-cli lib install "NimBLE-Arduino"@2.6.0
+          arduino-cli lib install "ArduinoJson"@7.3.1
 
-    - name: Compile PRIME
-      run: |
-        mkdir -p build-prime
-        mkdir -p sketch/Jarvis
-        cp Jarvis.ino sketch/Jarvis/Jarvis.ino
-        arduino-cli compile \
-          --fqbn "esp32:esp32:esp32s3:PartitionScheme=huge_app,FlashSize=16M,PSRAM=opi" \
-          --build-path $PWD/build-prime \
-          sketch/Jarvis/Jarvis.ino
-
-    - name: Upload PRIME firmware
-      uses: actions/upload-artifact@v4
-      with:
-        name: jarvis-prime-firmware
-        path: |
-          build-prime/*.bin
-          build-prime/*.elf
-        retention-days: 30
-
-  # ─── JARVIS CONSOLE — CYD 2.4" ────────────────────────────
-  build-console:
-    name: Build JARVIS CONSOLE (CYD)
-    runs-on: ubuntu-latest
-
-    steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-
-    - name: Setup Arduino CLI
-      uses: arduino/setup-arduino-cli@v2
-
-    - name: Install ESP32 platform
-      run: |
-        arduino-cli config init
-        arduino-cli config add board_manager.additional_urls \
-          https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
-        arduino-cli core update-index
-        arduino-cli core install esp32:esp32@3.3.13
-
-    - name: Install CONSOLE libraries
-      run: |
-        arduino-cli lib install "ArduinoJson"@7.3.1
-        arduino-cli lib install "TFT_eSPI"
-
-    - name: Setup TFT_eSPI for CYD
-      run: |
-        # نسخ User_Setup.h إلى مكتبة TFT_eSPI
-        TFTDIR=$(arduino-cli lib list --format json | python3 -c \
-          "import json,sys; libs=json.load(sys.stdin); \
-           [print(l['library']['install_dir']) for l in libs if 'TFT_eSPI' in l['library']['name']]" \
-          2>/dev/null | head -1)
-        if [ -n "$TFTDIR" ]; then
-          cp Jarvis_Console/User_Setup.h "$TFTDIR/User_Setup.h"
-          echo "✅ User_Setup.h copied to $TFTDIR"
-        else
-          echo "⚠️  TFT_eSPI dir not found, trying fallback path"
-          TFTDIR=$(find ~/Arduino/libraries -name "TFT_eSPI" -type d 2>/dev/null | head -1)
-          if [ -n "$TFTDIR" ]; then
-            cp Jarvis_Console/User_Setup.h "$TFTDIR/User_Setup.h"
+      - name: Inject API key from GitHub Secret
+        env:
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+        run: |
+          if [ -n "$GEMINI_KEY" ]; then
+            echo "Injecting GEMINI_KEY into firmware..."
+            sed -i "s|#define DEFAULT_GEMINI_KEY \".*\"|#define DEFAULT_GEMINI_KEY \"${GEMINI_KEY}\"|g" Jarvis.ino
+            echo "Done. Key length: ${#GEMINI_KEY}"
+          else
+            echo "WARNING: GEMINI_KEY secret not set — key will be empty. Set it in GitHub Settings > Secrets."
           fi
-        fi
 
-    - name: Compile CONSOLE
-      run: |
-        mkdir -p build-console
-        arduino-cli compile \
-          --fqbn "esp32:esp32:esp32" \
-          --build-path $PWD/build-console \
-          Jarvis_Console/Jarvis_Console.ino
+      - name: Build JARVIS PRIME
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:PartitionScheme=huge_app,FlashSize=16M \
+            --output-dir build-prime \
+            --warnings all \
+            . 2>&1 | tail -60
 
-    - name: Upload CONSOLE firmware
-      uses: actions/upload-artifact@v4
-      with:
-        name: jarvis-console-firmware
-        path: |
-          build-console/*.bin
-          build-console/*.elf
-        retention-days: 30
+      - name: Upload PRIME firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-prime-firmware-v4
+          path: |
+            build-prime/*.bin
+            build-prime/*.elf
+          retention-days: 30
+
+  # ═══════════════════════════════════════════════
+  #  JARVIS CONSOLE v2.0 — CYD 2.4" (ESP32)
+  # ═══════════════════════════════════════════════
+  build-console:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Arduino CLI
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+
+      - name: Configure Arduino CLI
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+
+      - name: Install ESP32 platform
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+
+      - name: Install libraries (CONSOLE)
+        run: |
+          arduino-cli lib install "TFT_eSPI"
+          arduino-cli lib install "ArduinoJson"@7.3.1
+
+      - name: Configure TFT_eSPI with User_Setup.h
+        run: |
+          LIB_DIR="$HOME/Arduino/libraries/TFT_eSPI"
+          if [ -d "$LIB_DIR" ]; then
+            cp Jarvis_Console/User_Setup.h "$LIB_DIR/User_Setup.h"
+            echo "User_Setup.h copied to $LIB_DIR"
+          else
+            echo "ERROR: TFT_eSPI library not found at $LIB_DIR"
+            find $HOME -name "TFT_eSPI.h" 2>/dev/null | head -5
+            exit 1
+          fi
+
+      - name: Build CONSOLE
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32:PartitionScheme=default \
+            --output-dir build-console \
+            --warnings all \
+            Jarvis_Console/ 2>&1 | tail -60
+
+      - name: Upload CONSOLE firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-console-firmware-v2
+          path: |
+            build-console/*.bin
+            build-console/*.elf
+          retention-days: 30
