@@ -26,6 +26,9 @@
 #include <TFT_eSPI.h>
 #include <SPI.h>
 #include <PubSubClient.h>
+#include <BLEDevice.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
 
 // ─── Core type — defined here so Arduino preprocessor sees it first ───────────
 struct TPoint { int x; int y; bool pressed; };
@@ -129,6 +132,132 @@ struct WifiNet {
 #define WIFI_MAX 25
 WifiNet wifiNets[WIFI_MAX];
 int wifiNetCount = 0;
+
+// ─── Network Device Discovery ────────────────────────────────
+struct NetDevice {
+  String ip;
+  String name;      // hostname أو "JARVIS-PRIME"
+  bool   isPrime;   // هل هو JARVIS PRIME؟
+  uint32_t lastSeen;
+};
+#define NETDEV_MAX 20
+NetDevice netDevices[NETDEV_MAX];
+int netDevCount = 0;
+bool netScanBusy = false;
+uint32_t lastNetScan = 0;
+
+void netScanPing(){
+  // نمسح /24 subnet بسرعة (أول 50 IP)
+  if(WiFi.status()!=WL_CONNECTED) return;
+  netScanBusy = true;
+  netDevCount = 0;
+  IPAddress base = WiFi.localIP();
+  base[3] = 1;
+  for(int i=1;i<=60&&netDevCount<NETDEV_MAX;i++){
+    IPAddress target = WiFi.localIP();
+    target[3] = i;
+    // تخطى نفسك
+    if(target==WiFi.localIP()) continue;
+    WiFiClient c;
+    c.setTimeout(80);
+    if(c.connect(target,80)){
+      // جرب /api/state (JARVIS PRIME endpoint)
+      c.print("GET /api/state HTTP/1.0\r\nHost: x\r\nConnection: close\r\n\r\n");
+      uint32_t t0=millis();
+      String resp="";
+      while(millis()-t0<300 && c.connected()){
+        if(c.available()) resp+=(char)c.read();
+      }
+      c.stop();
+      bool isPrime = resp.indexOf("\"mood\"")>=0 || resp.indexOf("jarvis")>=0;
+      netDevices[netDevCount++] = {
+        target.toString(),
+        isPrime?"JARVIS-PRIME":"device",
+        isPrime, millis()/1000
+      };
+      if(isPrime && !cfgPrimeIP.length()){
+        // اكتشف PRIME تلقائياً
+        cfgPrimeIP = target.toString();
+        addLog("PRIME found: "+cfgPrimeIP, C_GOLD);
+      }
+    }
+  }
+  netScanBusy = false;
+}
+
+// ─── Known Devices & Proximity Alert ─────────────────────────
+// CONSOLE يراقب BLE + WiFi للتعرف على الأجهزة المحفوظة
+struct KnownDevice {
+  String mac;    // MAC address (BLE أو WiFi)
+  String name;   // اسم مخصص
+  bool   alert;  // ينبّه لما يظهر؟
+  bool   nearby; // موجود الحين؟
+  int    rssi;
+  uint32_t lastSeen;
+};
+#define KNOWN_MAX 10
+KnownDevice knownDevices[KNOWN_MAX];
+int knownCount = 0;
+
+// أضف جهاز معروف (تحفظ في Preferences)
+void addKnownDevice(const String &mac, const String &name, bool alert=true){
+  if(knownCount>=KNOWN_MAX) return;
+  knownDevices[knownCount++] = {mac, name, alert, false, -100, 0};
+}
+
+// ابحث عن جهاز معروف بالـ MAC
+int findKnown(const String &mac){
+  for(int i=0;i<knownCount;i++)
+    if(knownDevices[i].mac.equalsIgnoreCase(mac)) return i;
+  return -1;
+}
+
+// BLE scan لاكتشاف الأجهزة القريبة
+BLEScan *bleScan = nullptr;
+bool    bleScanBusy = false;
+uint32_t lastBleScan = 0;
+
+class ProxCallback : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice dev) override {
+    String mac = String(dev.getAddress().toString().c_str());
+    int    rssi = dev.getRSSI();
+    // Check known list
+    int idx = findKnown(mac);
+    if(idx>=0){
+      bool wasNearby = knownDevices[idx].nearby;
+      knownDevices[idx].nearby  = (rssi > -80);
+      knownDevices[idx].rssi    = rssi;
+      knownDevices[idx].lastSeen= millis()/1000;
+      if(!wasNearby && knownDevices[idx].nearby && knownDevices[idx].alert){
+        // جهاز معروف اقترب!
+        addLog("NEAR: "+knownDevices[idx].name, C_GOLD);
+        tone(BUZZER,1000,80); delay(100); tone(BUZZER,1200,80);
+        // أعلم PRIME
+        sendToPrime("known_device","name",knownDevices[idx].name);
+      }
+    }
+    // أيضاً ابحث في netDevices لو تعرفنا عليه قبل
+    mac.toUpperCase();
+  }
+};
+ProxCallback proxCb;
+
+void startBleScan(){
+  if(bleScanBusy) return;
+  uint32_t now=millis();
+  if(now-lastBleScan<30000) return; // كل 30 ثانية
+  lastBleScan=now;
+  if(!bleScan){
+    BLEDevice::init("JARVIS-CONSOLE");
+    bleScan = BLEDevice::getScan();
+    bleScan->setAdvertisedDeviceCallbacks(&proxCb, true);
+    bleScan->setActiveScan(false);
+    bleScan->setInterval(80);
+    bleScan->setWindow(70);
+  }
+  bleScanBusy=true;
+  bleScan->start(3, [](BLEScanResults r){ bleScanBusy=false; }, false);
+}
 
 // ─── Logs ───────────────────────────────────────────────────
 #define LOG_MAX 30
@@ -258,6 +387,30 @@ void consoleMqttCallback(char *topic, byte *payload, unsigned int len){
   if(d["reply"].is<const char*>()){
     String rep = d["reply"].as<String>();
     if(rep.length()) js.reply = rep;
+  }
+
+  // Known device proximity from PRIME BLE
+  if(ev=="known_near" || ev=="known_far"){
+    String mac = d["mac"]|"";
+    String name= d["name"]|"";
+    int rssi   = d["rssi"]|-100;
+    if(mac.length()){
+      int idx=findKnown(mac);
+      if(idx<0 && name.length() && knownCount<KNOWN_MAX){
+        addKnownDevice(mac,name,true);
+        idx=knownCount-1;
+      }
+      if(idx>=0){
+        bool wasNear=knownDevices[idx].nearby;
+        knownDevices[idx].nearby=(ev=="known_near");
+        knownDevices[idx].rssi=rssi;
+        knownDevices[idx].lastSeen=millis()/1000;
+        if(!wasNear && ev=="known_near"){
+          addLog("NEAR: "+name, C_GOLD);
+          tone(BUZZER,1000,80);
+        }
+      }
+    }
   }
 
   // Handle AI reply
@@ -452,21 +605,159 @@ void addMind(const String &txt, bool fromJarvis){
   mindMsgs[mindCount++] = {txt, fromJarvis, millis()/1000};
 }
 
-// ─── CMD Keyboard (simple virtual) ──────────────────────────
-struct CmdKey { const char *label; int x,y,w,h; uint16_t col; };
+// ─── Virtual Keyboard ────────────────────────────────────────
 const char *AI_PROMPTS[]={
   "وضعك؟","نكتة","شعر","سر","تحفز","وقت","chaos"
 };
 #define AI_PROMPT_COUNT 7
 
-// الـ keyboard للـ AI tab
-const char *KB_ROWS[] = {
-  "1234567890",
-  "qwertyuiop",
-  "asdfghjkl",
-  "zxcvbnm<>"
-};
-#define KB_ROWS_COUNT 4
+// 3 layers: lowercase / uppercase / numbers+symbols
+// كل سطر 10 حروف
+const char *KB_LOWER[] = { "qwertyuiop","asdfghjkl","zxcvbnm   " };
+const char *KB_UPPER[] = { "QWERTYUIOP","ASDFGHJKL","ZXCVBNM   " };
+const char *KB_NUM[]   = { "1234567890","!@#$%^&*()","-=[]\\;',./" };
+#define KB_ROWS_COUNT 3
+#define KB_COLS_COUNT 10
+
+// Keyboard state
+bool  kbVisible  = false;
+int   kbLayer    = 0;   // 0=lower 1=upper 2=num
+// Key geometry (drawn over full content area when visible)
+#define KB_Y      (TAB_H + 2)        // top of keyboard area
+#define KB_KEY_W  30
+#define KB_KEY_H  28
+#define KB_ROW_Y0 (KB_Y)             // row 0 starts here
+// Row x offsets (pixels) to centre each row
+static const int KB_ROW_X[] = { 5, 20, 35 };
+
+const char *kbRowPtr(int row){
+  const char **rows = kbLayer==1?KB_UPPER : kbLayer==2?KB_NUM : KB_LOWER;
+  return rows[row];
+}
+
+void drawKeyboard(){
+  // Dark background
+  spr.fillRect(0, KB_Y, SCR_W, SCR_H - KB_Y, 0x1082);
+
+  // Input bar at top of keyboard
+  spr.fillRect(0, KB_Y, SCR_W, 22, C_PANEL);
+  spr.drawRect(0, KB_Y, SCR_W, 22, C_GOLD);
+  spr.setTextColor(mindInput.length()?C_WHITE:C_DIM);
+  spr.setTextSize(1);
+  String disp = mindInput+"_";
+  if(disp.length()>42) disp = disp.substring(disp.length()-42);
+  spr.setCursor(4, KB_Y+7); spr.print(disp.c_str());
+
+  // ⌫ icon
+  spr.setTextColor(C_RED);
+  spr.setCursor(SCR_W-18, KB_Y+7); spr.print("<");
+
+  // Keys
+  int ky = KB_Y + 24;
+  for(int r=0;r<KB_ROWS_COUNT;r++){
+    const char *row = kbRowPtr(r);
+    int len = strlen(row);
+    int rx = KB_ROW_X[r];
+    for(int c=0;c<len;c++){
+      char ch = row[c];
+      int kx = rx + c*(KB_KEY_W+2);
+      bool empty = (ch==' ');
+      if(empty) continue;
+      uint16_t bg = C_PANEL;
+      uint16_t fg = C_WHITE;
+      spr.fillRoundRect(kx, ky+r*(KB_KEY_H+3), KB_KEY_W, KB_KEY_H, 4, bg);
+      spr.drawRoundRect(kx, ky+r*(KB_KEY_H+3), KB_KEY_W, KB_KEY_H, 4, C_DIM);
+      spr.setTextColor(fg); spr.setTextSize(2);
+      spr.setCursor(kx+8, ky+r*(KB_KEY_H+3)+6);
+      spr.print(ch);
+    }
+  }
+
+  // Bottom row: layer toggle | SPACE | SEND
+  int botY = ky + KB_ROWS_COUNT*(KB_KEY_H+3) + 2;
+
+  // [123] or [abc]
+  spr.fillRoundRect(2, botY, 44, KB_KEY_H, 4, C_PANEL);
+  spr.drawRoundRect(2, botY, 44, KB_KEY_H, 4, C_EYE);
+  spr.setTextColor(C_EYE); spr.setTextSize(1);
+  spr.setCursor(6, botY+10);
+  spr.print(kbLayer==2?"abc":"123");
+
+  // [SPACE]
+  spr.fillRoundRect(50, botY, 160, KB_KEY_H, 4, C_PANEL);
+  spr.drawRoundRect(50, botY, 160, KB_KEY_H, 4, C_DIM);
+  spr.setTextColor(C_DIM); spr.setTextSize(1);
+  spr.setCursor(110, botY+10); spr.print("SPACE");
+
+  // [SEND]
+  spr.fillRoundRect(214, botY, 102, KB_KEY_H, 4, C_GOLD);
+  spr.setTextColor(C_BLACK); spr.setTextSize(1);
+  spr.setCursor(240, botY+10); spr.print("SEND >");
+
+  // [^] shift indicator
+  spr.fillRoundRect(2, botY-32, 44, 26, 4, kbLayer==1?C_EYE:C_PANEL);
+  spr.drawRoundRect(2, botY-32, 44, 26, 4, C_DIM);
+  spr.setTextColor(kbLayer==1?C_BLACK:C_DIM); spr.setTextSize(1);
+  spr.setCursor(14, botY-22); spr.print("SHF");
+}
+
+bool handleKbTouch(int tx, int ty){
+  if(!kbVisible) return false;
+
+  // Input bar backspace
+  if(ty>=KB_Y && ty<KB_Y+22){
+    if(tx>SCR_W-25){
+      if(mindInput.length()) mindInput.remove(mindInput.length()-1);
+    }
+    return true;
+  }
+
+  int ky = KB_Y + 24;
+  int botY = ky + KB_ROWS_COUNT*(KB_KEY_H+3) + 2;
+
+  // Bottom row
+  if(ty>=botY && ty<botY+KB_KEY_H){
+    if(tx<48){           // [123/abc]
+      kbLayer = (kbLayer==2)?0:2;
+    } else if(tx<214){   // SPACE
+      if(mindInput.length()<80) mindInput += " ";
+    } else {             // SEND
+      if(mindInput.length()){
+        addMind(mindInput, false);
+        sendAskAI(mindInput);
+        mindInput="";
+        kbVisible=false;
+      }
+    }
+    return true;
+  }
+
+  // Shift row (above bottom row)
+  if(ty>=botY-32 && ty<botY-6 && tx<48){
+    kbLayer = (kbLayer==1)?0:1;
+    return true;
+  }
+
+  // Key rows
+  for(int r=0;r<KB_ROWS_COUNT;r++){
+    int rowY = ky + r*(KB_KEY_H+3);
+    if(ty>=rowY && ty<rowY+KB_KEY_H){
+      int rx = KB_ROW_X[r];
+      int col = (tx - rx) / (KB_KEY_W+2);
+      if(col<0||col>=KB_COLS_COUNT) return true;
+      const char *row = kbRowPtr(r);
+      if(col>=(int)strlen(row)) return true;
+      char ch = row[col];
+      if(ch!=' ' && mindInput.length()<80){
+        mindInput += ch;
+        if(kbLayer==1) kbLayer=0; // auto back to lower after uppercase
+        tone(BUZZER,1200,20);
+      }
+      return true;
+    }
+  }
+  return true; // absorb any touch while kb visible
+}
 
 // ─── Draw functions ──────────────────────────────────────────
 void drawTabs(){
@@ -615,6 +906,23 @@ void drawBT(){
     y+=16;
     if(y>STATUS_Y-10) break;
   }
+  // Known Devices panel
+  if(knownCount>0 && y<=STATUS_Y-20){
+    spr.fillRect(0,y,SCR_W,14,C_PANEL);
+    spr.setTextColor(C_GOLD);spr.setTextSize(1);
+    spr.setCursor(2,y+3);spr.print("Known:");
+    int dx=50;
+    for(int i=0;i<knownCount&&dx<SCR_W-20;i++){
+      uint16_t nc=knownDevices[i].nearby?C_GREEN:C_DIM;
+      spr.setTextColor(nc);
+      spr.setCursor(dx,y+3);
+      spr.print(knownDevices[i].name.c_str());
+      spr.setTextColor(nc);
+      spr.setCursor(dx+knownDevices[i].name.length()*6+2,y+3);
+      spr.print(knownDevices[i].nearby?"●":"○");
+      dx+=knownDevices[i].name.length()*6+16;
+    }
+  }
 }
 
 // ─── Deauth State (للتعاون CONSOLE↔PRIME) ────────────────────
@@ -674,9 +982,34 @@ void drawWifi(){
     y+=15;
     if(y>STATUS_Y-10) break;
   }
+  // أجهزة مكتشفة على الشبكة
+  if(netDevCount>0){
+    int ny=STATUS_Y-18;
+    spr.fillRect(0,ny,SCR_W,18,C_PANEL);
+    spr.setTextColor(C_EYE);spr.setTextSize(1);
+    spr.setCursor(2,ny+5);
+    spr.print("Found:");
+    int dx=46;
+    for(int i=0;i<min(netDevCount,4);i++){
+      uint16_t nc=netDevices[i].isPrime?C_GOLD:C_DIM;
+      spr.setTextColor(nc);
+      spr.setCursor(dx,ny+5);
+      String label=netDevices[i].isPrime?"PRIME":netDevices[i].ip.substring(netDevices[i].ip.lastIndexOf('.')+1);
+      spr.print(label.c_str());
+      dx+=label.length()*6+8;
+    }
+  } else {
+    // زر مسح الشبكة
+    spr.fillRect(0,STATUS_Y-18,SCR_W,18,C_PANEL);
+    spr.drawRect(0,STATUS_Y-18,SCR_W,18,C_DIM);
+    spr.setTextColor(netScanBusy?C_YELLOW:C_EYE);spr.setTextSize(1);
+    spr.setCursor(4,STATUS_Y-12);
+    spr.print(netScanBusy?"Scanning network...":"[Scan Network] touch here");
+  }
+
   // تلميح
   spr.setTextColor(C_TEAL);spr.setTextSize(1);
-  spr.setCursor(2,STATUS_Y-16);
+  spr.setCursor(2,STATUS_Y-30);
   spr.print(deauthActive?"Touch: stop deauth":"Touch network: DEAUTH");
 }
 
@@ -762,6 +1095,9 @@ void drawLogs(){
 
 // ─── Draw MIND (AI Brain tab) ─────────────────────────────────
 void drawMind(){
+  // لو keyboard مفتوح ارسم الـ keyboard بس
+  if(kbVisible){ drawKeyboard(); return; }
+
   int y = CONTENT_Y + 2;
   // Header
   spr.fillRect(0,y,SCR_W,14,C_PANEL);
@@ -769,10 +1105,14 @@ void drawMind(){
   spr.setCursor(4,y+3); spr.print("JARVIS MIND");
   spr.setTextColor(js.busy?C_YELLOW:C_EYE);
   spr.setCursor(SCR_W-50,y+3); spr.print(js.busy?"thinking...":"ready");
+  // MQTT status
+  spr.setTextColor(mqttClient.connected()?C_GREEN:C_DIM);
+  spr.setCursor(SCR_W-100,y+3);
+  spr.print(mqttClient.connected()?"[MQTT]":"[HTTP]");
   y += 16;
 
   // Chat messages area
-  int chatH = CONTENT_H - 60; // reserve bottom for input
+  int chatH = CONTENT_H - 60; // reserve bottom for input+prompts
   int msgH  = 18;
   int start = max(0, mindCount - chatH/msgH);
   for(int i=start; i<mindCount && y < CONTENT_Y+chatH; i++){
@@ -780,10 +1120,8 @@ void drawMind(){
     uint16_t bg  = jv ? 0x0821 : 0x0404;
     uint16_t col = jv ? C_EYE  : C_WHITE;
     spr.fillRect(0,y,SCR_W,msgH,bg);
-    // Icon
     spr.setTextColor(jv?C_EYE:C_DIM);
     spr.setCursor(2,y+5); spr.print(jv?"J:":"U:");
-    // Text (wrap at ~44 chars)
     spr.setTextColor(col);
     String txt = mindMsgs[i].text;
     if(txt.length()>44) txt = txt.substring(0,41)+"...";
@@ -793,19 +1131,22 @@ void drawMind(){
   if(!mindCount){
     spr.setTextColor(C_DIM); spr.setTextSize(1);
     spr.setCursor(10,CONTENT_Y+50);
-    spr.print("Touch a prompt button below");
+    spr.print("Touch input bar to type");
     spr.setCursor(10,CONTENT_Y+65);
-    spr.print("or type your message");
+    spr.print("or tap a quick prompt");
   }
 
-  // Input box
+  // Input box — tap to open keyboard
   int iy = STATUS_Y - 60;
   spr.fillRect(0,iy,SCR_W,22,C_PANEL);
   spr.drawRect(0,iy,SCR_W,22,C_GOLD);
   spr.setTextColor(mindInput.length()?C_WHITE:C_DIM);
-  String disp = mindInput.length()?mindInput+"_":"اكتب سؤال...";
-  if(disp.length()>42) disp=disp.substring(disp.length()-42);
+  String disp = mindInput.length()? mindInput+"_" : "[ tap to type ]";
+  if(disp.length()>40) disp=disp.substring(disp.length()-40);
   spr.setCursor(4,iy+7); spr.print(disp.c_str());
+  // keyboard icon
+  spr.setTextColor(C_EYE);
+  spr.setCursor(SCR_W-20,iy+7); spr.print("KB");
 
   // Quick prompt buttons (2 rows, 4 cols)
   int by = iy + 24;
@@ -844,7 +1185,7 @@ void handleTouch(int tx, int ty){
   if(ty<TAB_H){
     int tw=SCR_W/T_COUNT;
     int t=tx/tw;
-    if(t>=0&&t<T_COUNT) curTab=(Tab)t;
+    if(t>=0&&t<T_COUNT){ curTab=(Tab)t; kbVisible=false; }
     return;
   }
 
@@ -907,9 +1248,32 @@ void handleTouch(int tx, int ty){
     }
     case T_WIFI: {
       int y=CONTENT_Y+4+14;
-      // Check stop deauth button
+      // Network scan button (bottom bar)
+      if(ty>=STATUS_Y-18 && !netScanBusy){
+        // tap on a discovered device → set as PRIME IP
+        if(netDevCount>0){
+          int dx=46;
+          for(int i=0;i<min(netDevCount,4);i++){
+            String label=netDevices[i].isPrime?"PRIME":netDevices[i].ip.substring(netDevices[i].ip.lastIndexOf('.')+1);
+            int dw=label.length()*6+8;
+            if(tx>=dx && tx<dx+dw){
+              cfgPrimeIP=netDevices[i].ip;
+              prefs.putString("prime_ip",cfgPrimeIP);
+              addLog("PRIME set: "+cfgPrimeIP, C_GOLD);
+              break;
+            }
+            dx+=dw;
+          }
+        } else {
+          // ابدأ مسح الشبكة في background
+          addLog("Network scan...",C_EYE);
+          netScanPing();
+          addLog(String("Found ")+netDevCount+" devices",C_GREEN);
+        }
+        break;
+      }
+      // Stop deauth button
       if(deauthActive && ty<CONTENT_Y+4+12 && tx>SCR_W-70){
-        // Stop deauth
         sendToPrime("deauth_stop");
         deauthActive=false; selectedWifi=-1;
         addLog("DEAUTH stopped",C_YELLOW);
@@ -919,7 +1283,6 @@ void handleTouch(int tx, int ty){
       int row=(ty-y)/15;
       if(row>=0&&row<min(wifiNetCount,12)){
         if(deauthActive && selectedWifi==row){
-          // إيقاف deauth
           sendToPrime("deauth_stop");
           deauthActive=false; selectedWifi=-1;
           addLog("DEAUTH stopped",C_YELLOW);
@@ -937,32 +1300,28 @@ void handleTouch(int tx, int ty){
       break;
     }
     case T_MIND: {
+      // لو keyboard مفتوح وجّه اللمس له
+      if(kbVisible){
+        handleKbTouch(tx,ty);
+        break;
+      }
       int iy = STATUS_Y - 60;
+      // Input bar → افتح keyboard
+      if(ty >= iy && ty < iy+22){
+        kbVisible = true;
+        kbLayer   = 0;
+        break;
+      }
       // Quick AI prompts
       int by = iy + 24;
       if(ty >= by && ty < by + 36){
-        int col = (tx-4)/78;
-        int row = (ty-by)/18;
-        int idx = row*4+col;
+        int col2 = (tx-4)/78;
+        int row2 = (ty-by)/18;
+        int idx = row2*4+col2;
         if(idx>=0 && idx<AI_PROMPT_COUNT){
           addMind(AI_PROMPTS[idx], false);
           sendAskAI(AI_PROMPTS[idx]);
-          addLog(String("AI ask: ")+AI_PROMPTS[idx], C_GOLD);
-        }
-      }
-      // Input box area - simulate keyboard (up/down = browse history)
-      if(ty >= iy && ty < iy+22){
-        // Backspace if right side
-        if(tx > SCR_W-30){
-          if(mindInput.length()) mindInput.remove(mindInput.length()-1);
-        }
-        // Send if far right
-        else if(tx > SCR_W-60){
-          if(mindInput.length()){
-            addMind(mindInput, false);
-            sendAskAI(mindInput);
-            mindInput = "";
-          }
+          addLog(String("AI: ")+AI_PROMPTS[idx], C_GOLD);
         }
       }
       break;
@@ -1067,6 +1426,10 @@ void setup(){
   addLog("CONSOLE v2.0 booted!",C_GOLD);
   if(cfgPrimeIP.length()) addLog("PRIME: "+cfgPrimeIP,C_EYE);
 
+  // Known devices (أضف MAC أجهزتك هنا)
+  // addKnownDevice("AA:BB:CC:DD:EE:FF","My Phone",true);
+  // PRIME يضيف نفسه تلقائياً عبر MQTT state
+
   // MQTT setup
   mqttClient.setServer(MQTT_HOST, MQTT_PORT);
   mqttClient.setCallback(consoleMqttCallback);
@@ -1090,6 +1453,7 @@ uint32_t lastTouchT = 0;
 void loop(){
   server.handleClient();
   consoleMqttLoop();
+  startBleScan(); // BLE proximity scan background
 
   // Fetch PRIME state كل 3 ثواني (HTTP فقط لو مو MQTT mode)
   uint32_t now=millis();
