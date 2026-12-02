@@ -31,7 +31,7 @@ jobs:
 
       - name: Install libraries (PRIME)
         run: |
-          arduino-cli lib install "Arduino_GFX_Library"
+          arduino-cli lib install "GFX Library for Arduino"
           arduino-cli lib install "NimBLE-Arduino"@2.6.0
           arduino-cli lib install "ArduinoJson"@7.3.1
 
