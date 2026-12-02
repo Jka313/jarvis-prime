@@ -35,7 +35,7 @@ jobs:
         mkdir -p sketch/Jarvis
         cp Jarvis.ino sketch/Jarvis/Jarvis.ino
         arduino-cli compile \
-          --fqbn esp32:esp32:esp32 \
+          --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" \
           --build-path $PWD/build \
           sketch/Jarvis/Jarvis.ino
     
