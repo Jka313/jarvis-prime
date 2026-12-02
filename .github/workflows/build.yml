@@ -35,13 +35,19 @@ jobs:
           arduino-cli lib install "NimBLE-Arduino"@2.6.0
           arduino-cli lib install "ArduinoJson"@7.3.1
 
+      - name: Prepare sketch folder structure
+        run: |
+          # Arduino CLI يتطلب أن الـ .ino يكون داخل مجلد بنفس اسمه
+          mkdir -p Jarvis
+          cp Jarvis.ino Jarvis/Jarvis.ino
+
       - name: Inject API key from GitHub Secret
         env:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
         run: |
           if [ -n "$GEMINI_KEY" ]; then
             echo "Injecting GEMINI_KEY into firmware..."
-            sed -i "s|#define DEFAULT_GEMINI_KEY \".*\"|#define DEFAULT_GEMINI_KEY \"${GEMINI_KEY}\"|g" Jarvis.ino
+            sed -i "s|#define DEFAULT_GEMINI_KEY \".*\"|#define DEFAULT_GEMINI_KEY \"${GEMINI_KEY}\"|g" Jarvis/Jarvis.ino
             echo "Done. Key length: ${#GEMINI_KEY}"
           else
             echo "WARNING: GEMINI_KEY secret not set — key will be empty. Set it in GitHub Settings > Secrets."
@@ -53,7 +59,7 @@ jobs:
             --fqbn esp32:esp32:esp32s3:PartitionScheme=huge_app,FlashSize=16M \
             --output-dir build-prime \
             --warnings all \
-            . 2>&1 | tail -60
+            Jarvis/ 2>&1 | tail -60
 
       - name: Upload PRIME firmware artifact
         uses: actions/upload-artifact@v4
