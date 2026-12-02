@@ -146,6 +146,12 @@ int netDevCount = 0;
 bool netScanBusy = false;
 uint32_t lastNetScan = 0;
 
+// ─── Forward declarations ─────────────────────────────────────
+void sendToPrimeMQTT(const String &cmd, const String &key, const String &val);
+void sendToPrime(const String &cmd, const String &key, const String &val);
+void addLog(const String &msg, uint16_t col);
+// ─────────────────────────────────────────────────────────────
+
 void netScanPing(){
   // نمسح /24 subnet بسرعة (أول 50 IP)
   if(WiFi.status()!=WL_CONNECTED) return;
@@ -1211,7 +1217,6 @@ void handleTouch(int tx, int ty){
         int row=(ty-y)/30, col=(tx-4)/156;
         int idx=row*2+col;
         const char *cmds[]={"chaos_on","chaos_off","wifi_scan","bt_scan","mood","mood","ask_ai","clear_mem"};
-        const char *extras[]={"","","","","happy","angry","صحى يا جارفس!",""};
         if(idx>=0&&idx<8){
           if(idx==4) sendToPrime("mood","mood","happy");
           else if(idx==5) sendToPrime("mood","mood","angry");
