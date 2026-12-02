@@ -74,6 +74,7 @@ Arduino_Canvas *gfx  = new Arduino_Canvas(240,135,panel);
 #define C_BLUE   0x001F
 #define C_TEAL   0x0410
 #define C_GOLD   0xFEA0
+#define C_CYAN   0x07FF   // alias for C_EYE
 
 // ─── إعدادات ────────────────────────────────────────────────
 Preferences prefs;
@@ -353,10 +354,10 @@ void sendBleSpam(int type){
   NimBLEAdvertisementData advData;
   int t=(type==3)?(bleSpamCount%4):type;
   switch(t){
-    case 0: advData.addData((const char*)applePopup,   sizeof(applePopup));   stats.appleHits++;   break;
-    case 1: advData.addData((const char*)androidFastPair,sizeof(androidFastPair));stats.androidHits++;break;
-    case 2: advData.addData((const char*)windowsSwiftPair,sizeof(windowsSwiftPair));stats.windowsHits++;break;
-    case 3: advData.addData((const char*)appleTV,      sizeof(appleTV));      stats.appleHits++;   break;
+    case 0: advData.addData((const uint8_t*)applePopup,   sizeof(applePopup));   stats.appleHits++;   break;
+    case 1: advData.addData((const uint8_t*)androidFastPair,sizeof(androidFastPair));stats.androidHits++;break;
+    case 2: advData.addData((const uint8_t*)windowsSwiftPair,sizeof(windowsSwiftPair));stats.windowsHits++;break;
+    case 3: advData.addData((const uint8_t*)appleTV,      sizeof(appleTV));      stats.appleHits++;   break;
   }
   pAdv->stop();
   pAdv->setAdvertisementData(advData);
@@ -462,7 +463,7 @@ void startChaos(){
 
   // 3. BLE SPAM
   pAdv=NimBLEDevice::getAdvertising();
-  pAdv->setScanResponse(true);
+  pAdv->setScanResponseData(NimBLEAdvertisementData());
   sendBleSpam(bleSpamType);
 
   showBubble("CHAOS v4.0 GENESIS >:) BLE+WiFi SPAM!",4000);
@@ -1211,10 +1212,14 @@ String settingsForm(bool setup){
     h+="</select>";
   }
   h+="<input id='ss' name='ssid' placeholder='اسم الشبكة' value='"+htmlEscape(cfgSsid)+"'>";
-  h+="<input name='pass' type='password' placeholder='"+(cfgPass.length()?"محفوظ (فارغ=نفس الباسورد)":"باسورد WiFi")+"'>";
+  h+="<input name='pass' type='password' placeholder='";
+  h+=(cfgPass.length()?"محفوظ (فارغ=نفس الباسورد)":"باسورد WiFi");
+  h+="'>";
   h+="</div><div class='card'>";
   h+="<label>مفتاح Gemini API (من aistudio.google.com)</label>";
-  h+="<input name='key' type='password' placeholder='"+(cfgKey.length()?"محفوظ ✓ (فارغ=نفس المفتاح)":"AQ. أو AIza...")+"'>";
+  h+="<input name='key' type='password' placeholder='";
+  h+=(cfgKey.length()?"محفوظ ✓ (فارغ=نفس المفتاح)":"AQ. أو AIza...");
+  h+="'>";
   h+="<label>الموديل</label>";
   h+="<input name='model' value='"+htmlEscape(cfgModel)+"' placeholder='gemini-2.5-flash'>";
   h+="<label>اسمك</label><input name='name' value='"+htmlEscape(cfgName)+"' placeholder='Jka'>";
