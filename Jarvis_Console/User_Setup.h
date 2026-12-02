@@ -20,6 +20,9 @@
 #define TFT_BL   21
 #define TFT_BACKLIGHT_ON HIGH
 
+// ─── Touch (XPT2046) ──────────────────────────────────────────
+#define TOUCH_CS 33   // XPT2046 CS pin on CYD
+
 // ─── SPI Speed ────────────────────────────────────────────────
 #define SPI_FREQUENCY       55000000
 #define SPI_READ_FREQUENCY   5000000

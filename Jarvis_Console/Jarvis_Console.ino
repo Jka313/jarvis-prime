@@ -56,6 +56,7 @@ TFT_eSprite spr = TFT_eSprite(&tft);
 #define C_TEAL   0x0410
 #define C_GOLD   0xFEA0
 #define C_BLUE   0x001F
+#define C_BLACK  0x0000
 #define C_DARKG  0x0320
 #define C_PANEL  0x0820
 
@@ -127,9 +128,9 @@ void addLog(const String &msg, uint16_t col = C_EYE){
 }
 
 // ─── Touch ──────────────────────────────────────────────────
-struct Touch { int x,y; bool pressed; };
+struct TPoint { int x,y; bool pressed; };
 
-Touch readTouch(){
+TPoint readTouch(){
   if(digitalRead(TOUCH_IRQ)!=LOW) return {0,0,false};
   SPI.beginTransaction(SPISettings(2000000,MSBFIRST,SPI_MODE0));
   digitalWrite(TOUCH_CS,LOW);
@@ -149,7 +150,7 @@ Touch readTouch(){
   return {x, y, true};
 }
 
-Touch lastTouch = {0,0,false};
+TPoint lastTouch = {0,0,false};
 uint32_t touchT = 0;
 bool touchHandled = false;
 
@@ -304,7 +305,7 @@ void handleJarvisMsg(){
     String da=d["data"]|"";
     String mood=d["mood"]|"";
     bool chaos=d["chaos"]|false;
-    int vic=d["victims"]|0;
+
     // Update state
     if(mood.length()) js.mood=mood;
     js.chaos=chaos;
@@ -477,6 +478,24 @@ void drawBT(){
   }
 }
 
+// ─── Deauth State (للتعاون CONSOLE↔PRIME) ────────────────────
+int selectedWifi = -1;      // شبكة WiFi محددة للـ deauth
+bool deauthActive = false;  // هل الـ deauth شغال من CONSOLE
+
+void sendDeauthCmd(int idx){
+  if(idx<0||idx>=wifiNetCount) return;
+  // نحتاج BSSID — نطلب من PRIME عبر ask_ai أو نستخدم scan results
+  // هنا نرسل أمر deauth_start مع channel فقط (BSSID من PRIME)
+  String cmd = "{\"cmd\":\"deauth_start\",\"bssid\":\"FF:FF:FF:FF:FF:FF\",\"ch\":" + String(wifiNets[idx].ch) + "}";
+  WiFiClient c; HTTPClient h;
+  h.begin(c,"http://"+cfgPrimeIP+"/api/console_cmd");
+  h.addHeader("Content-Type","application/json");
+  h.POST(cmd); h.end();
+  deauthActive = true;
+  selectedWifi = idx;
+  addLog("DEAUTH ch"+String(wifiNets[idx].ch)+": "+wifiNets[idx].ssid.substring(0,12), C_RED);
+}
+
 void drawWifi(){
   if(wifiNetCount==0){
     spr.setTextColor(C_DIM);spr.setTextSize(1);
@@ -485,29 +504,41 @@ void drawWifi(){
     return;
   }
   int y=CONTENT_Y+4;
+  // Header مع زر stop deauth
+  if(deauthActive){
+    spr.fillRect(SCR_W-70,y,70,12,C_RED);
+    spr.setTextColor(C_WHITE);spr.setTextSize(1);
+    spr.setCursor(SCR_W-66,y+2);spr.print("DEAUTH STOP");
+  }
   spr.setTextColor(C_GREEN);spr.setTextSize(1);
-  spr.setCursor(4,y);spr.print("WiFi Networks: ");spr.print(wifiNetCount);
+  spr.setCursor(4,y);spr.print("WiFi: ");spr.print(wifiNetCount);
+  if(deauthActive){spr.setTextColor(C_RED);spr.print(" [DEAUTH ON]");}
   y+=14;
-  int shown=min(wifiNetCount,13);
+  int shown=min(wifiNetCount,12);
   for(int i=0;i<shown;i++){
     bool alt=i%2==0;
-    spr.fillRect(0,y,SCR_W,15,alt?C_PANEL:C_BG);
+    bool sel=(i==selectedWifi&&deauthActive);
+    spr.fillRect(0,y,SCR_W,15,sel?0x6000:alt?C_PANEL:C_BG);
     // Lock
     spr.setTextColor(wifiNets[i].enc?C_YELLOW:C_GREEN);
     spr.setCursor(2,y+3);spr.print(wifiNets[i].enc?"L":"O");
     // SSID
-    spr.setTextColor(C_WHITE);
+    spr.setTextColor(sel?C_RED:C_WHITE);
     String s=wifiNets[i].ssid.length()?wifiNets[i].ssid:"(hidden)";
-    if(s.length()>24) s=s.substring(0,21)+"..";
+    if(s.length()>22) s=s.substring(0,19)+"..";
     spr.setCursor(16,y+3);spr.print(s.c_str());
     // Ch
     spr.setTextColor(C_DIM);
-    spr.setCursor(220,y+3);spr.print("ch");spr.print(wifiNets[i].ch);
+    spr.setCursor(214,y+3);spr.print("c");spr.print(wifiNets[i].ch);
     // Bar
-    drawSigBar(258,y+3,wifiNets[i].rssi,40,8);
+    drawSigBar(252,y+3,wifiNets[i].rssi,40,8);
     y+=15;
     if(y>STATUS_Y-10) break;
   }
+  // تلميح
+  spr.setTextColor(C_TEAL);spr.setTextSize(1);
+  spr.setCursor(2,STATUS_Y-16);
+  spr.print(deauthActive?"Touch: stop deauth":"Touch network: DEAUTH");
 }
 
 void drawCmd(){
@@ -572,7 +603,7 @@ void drawLogs(){
     spr.setTextColor(C_DIM);
     uint32_t sec=logs[i].ts;
     uint32_t m=sec/60,s=sec%60;
-    char ts[8]; snprintf(ts,8,"%02d:%02d ",m%60,s);
+    char ts[8]; snprintf(ts,8,"%02d:%02d ",(int)(m%60),(int)s);
     spr.setCursor(2,y+2);spr.print(ts);
     // Message
     spr.setTextColor(logs[i].col);
@@ -669,6 +700,30 @@ void handleTouch(int tx, int ty){
         if(idx>=0&&idx<AI_PROMPT_COUNT){
           sendAskAI(AI_PROMPTS[idx]);
           addLog(String("AI: ")+AI_PROMPTS[idx],C_GOLD);
+        }
+      }
+      break;
+    }
+    case T_WIFI: {
+      int y=CONTENT_Y+4+14;
+      // Check stop deauth button
+      if(deauthActive && ty<CONTENT_Y+4+12 && tx>SCR_W-70){
+        // Stop deauth
+        sendToPrime("deauth_stop");
+        deauthActive=false; selectedWifi=-1;
+        addLog("DEAUTH stopped",C_YELLOW);
+        break;
+      }
+      // Touch on network row = select for deauth
+      int row=(ty-y)/15;
+      if(row>=0&&row<min(wifiNetCount,12)){
+        if(deauthActive && selectedWifi==row){
+          // إيقاف deauth
+          sendToPrime("deauth_stop");
+          deauthActive=false; selectedWifi=-1;
+          addLog("DEAUTH stopped",C_YELLOW);
+        } else {
+          sendDeauthCmd(row);
         }
       }
       break;
@@ -803,7 +858,7 @@ void loop(){
   // Touch
   if(now-lastTouchT>80){
     lastTouchT=now;
-    Touch t=readTouch();
+    TPoint t=readTouch();
     if(t.pressed&&!touchHandled){
       touchHandled=true;
       handleTouch(t.x,t.y);
