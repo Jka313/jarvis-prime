@@ -32,10 +32,12 @@ jobs:
     - name: Compile
       run: |
         mkdir -p build
+        mkdir -p sketch/Jarvis
+        cp Jarvis.ino sketch/Jarvis/Jarvis.ino
         arduino-cli compile \
           --fqbn esp32:esp32:esp32 \
           --build-path $PWD/build \
-          Jarvis.ino
+          sketch/Jarvis/Jarvis.ino
     
     - name: Upload firmware artifact
       uses: actions/upload-artifact@v4
