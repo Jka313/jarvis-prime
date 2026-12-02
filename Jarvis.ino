@@ -34,6 +34,9 @@
 #include <time.h>
 #include <Arduino_GFX_Library.h>
 #include <NimBLEDevice.h>
+// ─── Btn struct ─────────────────────────────────────────────
+struct Btn{uint8_t pin;bool down=false;uint32_t t0=0;bool longDone=false;};
+
 // NimBLE: included via NimBLEDevice.h
 // NimBLE: included via NimBLEDevice.h
 
@@ -702,7 +705,6 @@ bool connectSTA(){
 }
 
 // ─── Buttons ──────────────────────────────────────────────────
-struct Btn{uint8_t pin;bool down=false;uint32_t t0=0;bool longDone=false;};
 Btn bL{BTN_L},bR{BTN_R};
 bool bothDown=false;uint32_t bothT0=0;bool bothFired=false;
 
