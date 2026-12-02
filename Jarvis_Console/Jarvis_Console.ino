@@ -17,6 +17,7 @@
   ================================================================
 */
 
+#include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
@@ -24,6 +25,10 @@
 #include <Preferences.h>
 #include <TFT_eSPI.h>
 #include <SPI.h>
+#include <PubSubClient.h>
+
+// ─── Core type — defined here so Arduino preprocessor sees it first ───────────
+struct TPoint { int x; int y; bool pressed; };
 
 // ─── Hardware CYD ────────────────────────────────────────────
 #define TOUCH_CS  33
@@ -61,14 +66,28 @@ TFT_eSprite spr = TFT_eSprite(&tft);
 #define C_PANEL  0x0820
 
 // ─── Tabs ───────────────────────────────────────────────────
-enum Tab { T_DASH, T_BT, T_WIFI, T_CMD, T_LOGS, T_COUNT };
+enum Tab { T_DASH, T_BT, T_WIFI, T_CMD, T_LOGS, T_MIND, T_COUNT };
 Tab curTab = T_DASH;
-const char *TAB_NAMES[] = {"DASH","BT","WIFI","CMD","LOGS"};
-uint16_t TAB_COLORS[] = {C_EYE, C_RED, C_GREEN, C_ORANGE, C_PURPLE};
+const char *TAB_NAMES[] = {"DASH","BT","WIFI","CMD","LOGS","AI"};
+uint16_t TAB_COLORS[] = {C_EYE, C_RED, C_GREEN, C_ORANGE, C_PURPLE, C_GOLD};
 
 // ─── Config ─────────────────────────────────────────────────
 Preferences prefs;
 String cfgSsid, cfgPass, cfgPrimeIP;
+
+// ─── MQTT (التواصل البعيد مع PRIME) ─────────────────────────
+#define MQTT_HOST   "broker.hivemq.com"
+#define MQTT_PORT   1883
+#define MQTT_CLIENT "jarvis-console"
+#define MQTT_TOPIC_CMD   "jarvis/cmd"       // يرسل أوامر لـ PRIME
+#define MQTT_TOPIC_STATE "jarvis/state"     // يستقبل حالة PRIME
+#define MQTT_TOPIC_REPLY "jarvis/reply"     // يستقبل ردود AI
+#define MQTT_TOPIC_EVENT "jarvis/event"     // يستقبل الأحداث
+
+WiFiClient mqttWifi;
+PubSubClient mqttClient(mqttWifi);
+uint32_t lastMqttRecon = 0;
+bool mqttRemoteMode = false;  // true = نتواصل عبر MQTT لا HTTP
 
 // ─── Web server ──────────────────────────────────────────────
 WebServer server(80);
@@ -128,8 +147,6 @@ void addLog(const String &msg, uint16_t col = C_EYE){
 }
 
 // ─── Touch ──────────────────────────────────────────────────
-struct TPoint { int x,y; bool pressed; };
-
 TPoint readTouch(){
   if(digitalRead(TOUCH_IRQ)!=LOW) return {0,0,false};
   SPI.beginTransaction(SPISettings(2000000,MSBFIRST,SPI_MODE0));
@@ -150,7 +167,6 @@ TPoint readTouch(){
   return {x, y, true};
 }
 
-TPoint lastTouch = {0,0,false};
 uint32_t touchT = 0;
 bool touchHandled = false;
 
@@ -225,9 +241,88 @@ void startAP(){
   server.begin();
 }
 
+// ─── MQTT Console ────────────────────────────────────────────
+void consoleMqttCallback(char *topic, byte *payload, unsigned int len){
+  String msg;
+  for(unsigned int i=0;i<len;i++) msg+=(char)payload[i];
+  JsonDocument d;
+  if(deserializeJson(d,msg)) return;
+  String ev = d["event"]|"";
+
+  // Update state from MQTT
+  js.console_online = true;
+  if(d["chaos"].is<bool>()) js.chaos = d["chaos"].as<bool>();
+  if(d["mood"].is<const char*>()) js.mood = d["mood"].as<String>();
+  if(d["mem"].is<int>()) js.mem = d["mem"].as<int>();
+  if(d["time"].is<const char*>()) js.time = d["time"].as<String>();
+  if(d["reply"].is<const char*>()){
+    String rep = d["reply"].as<String>();
+    if(rep.length()) js.reply = rep;
+  }
+
+  // Handle AI reply
+  if(ev=="ai_reply"){
+    String rep = d["data"]|"";
+    if(!rep.length()) rep = d["reply"]|"";
+    if(rep.length()){
+      addMind(rep, true);
+      tone(BUZZER,660,60);
+    }
+  }
+  // Chaos events
+  else if(ev=="chaos_start"){ js.chaos=true;  tone(BUZZER,880,200); }
+  else if(ev=="chaos_stop"){  js.chaos=false; tone(BUZZER,440,80); }
+  // Deauth events
+  else if(ev=="deauth_start"||ev=="deauth_tick"){
+    js.console_online=true;
+  }
+
+  // Log event
+  String logmsg="[MQTT]";
+  if(ev.length()) logmsg+=" "+ev;
+  String da=d["data"]|"";
+  if(da.length()) logmsg+=" "+da;
+  addLog(logmsg.substring(0,42), C_GOLD);
+}
+
+void consoleMqttReconnect(){
+  if(WiFi.status()!=WL_CONNECTED) return;
+  if(mqttClient.connected()) return;
+  uint32_t now=millis();
+  if(now-lastMqttRecon<8000) return;
+  lastMqttRecon=now;
+  if(mqttClient.connect(MQTT_CLIENT)){
+    mqttClient.subscribe(MQTT_TOPIC_STATE);
+    mqttClient.subscribe(MQTT_TOPIC_REPLY);
+    mqttClient.subscribe(MQTT_TOPIC_EVENT);
+    addLog("MQTT connected",C_GREEN);
+    mqttRemoteMode = true;
+  }
+}
+
+void consoleMqttLoop(){
+  consoleMqttReconnect();
+  if(mqttClient.connected()) mqttClient.loop();
+}
+
 // ─── JARVIS API ──────────────────────────────────────────────
+void sendToPrimeMQTT(const String &cmd, const String &key="", const String &val=""){
+  if(!mqttClient.connected()) return;
+  JsonDocument d;
+  d["cmd"]=cmd;
+  if(key.length()&&val.length()) d[key]=val;
+  String b; serializeJson(d,b);
+  mqttClient.publish(MQTT_TOPIC_CMD, b.c_str());
+}
+
 void sendToPrime(const String &cmd, const String &key="", const String &val=""){
-  if(!cfgPrimeIP.length()||WiFi.status()!=WL_CONNECTED) return;
+  if(WiFi.status()!=WL_CONNECTED) return;
+  // MQTT mode (internet) — أو HTTP mode (local)
+  if(mqttRemoteMode && mqttClient.connected()){
+    sendToPrimeMQTT(cmd, key, val);
+    return;
+  }
+  if(!cfgPrimeIP.length()) return;
   WiFiClient c; HTTPClient h; h.setTimeout(2000);
   h.begin(c,"http://"+cfgPrimeIP+"/api/console_cmd");
   h.addHeader("Content-Type","application/json");
@@ -239,7 +334,18 @@ void sendToPrime(const String &cmd, const String &key="", const String &val=""){
 }
 
 void sendAskAI(const String &prompt){
-  if(!cfgPrimeIP.length()||WiFi.status()!=WL_CONNECTED) return;
+  if(WiFi.status()!=WL_CONNECTED) return;
+  // Add to MIND tab as user message
+  addMind(prompt, false);
+  // MQTT mode
+  if(mqttRemoteMode && mqttClient.connected()){
+    JsonDocument d;
+    d["cmd"]="ask_ai"; d["prompt"]=prompt;
+    String b; serializeJson(d,b);
+    mqttClient.publish(MQTT_TOPIC_CMD, b.c_str());
+    return;
+  }
+  if(!cfgPrimeIP.length()) return;
   WiFiClient c; HTTPClient h; h.setTimeout(2000);
   h.begin(c,"http://"+cfgPrimeIP+"/api/console_cmd");
   h.addHeader("Content-Type","application/json");
@@ -314,20 +420,53 @@ void handleJarvisMsg(){
     String logmsg="["+ev+"] "+da;
     uint16_t col=C_EYE;
     if(ev=="chaos_start"){col=C_RED; tone(BUZZER,880,200);}
-    else if(ev=="chaos_stop"){col=C_GREEN;}
-    else if(ev=="ai_reply"){col=C_GOLD;}
+    else if(ev=="chaos_stop"){col=C_GREEN; tone(BUZZER,440,80);}
+    else if(ev=="ai_reply"){
+      col=C_GOLD;
+      // أضف رد الـ AI للـ MIND tab
+      if(da.length()) addMind(da, true);
+      // Switch to MIND tab if not there
+      // (don't force switch — user might be doing something else)
+    }
     else if(ev=="chaos_tick"){col=C_ORANGE;}
+    else if(ev=="deauth_tick"){col=C_RED;}
     addLog(logmsg.substring(0,42),col);
   }
   server.send(200,"application/json","{\"ok\":true}");
 }
 
+// ─── AI Mind State ────────────────────────────────────────────
+#define MIND_MSG_MAX 8
+struct MindMsg { String text; bool fromJarvis; uint32_t ts; };
+MindMsg mindMsgs[MIND_MSG_MAX];
+int mindCount = 0;
+String mindInput = "";
+bool mindTyping = false;
+int mindCursor = 0;
+
+void addMind(const String &txt, bool fromJarvis){
+  if(mindCount >= MIND_MSG_MAX){
+    for(int i=1;i<MIND_MSG_MAX;i++) mindMsgs[i-1]=mindMsgs[i];
+    mindCount--;
+  }
+  mindMsgs[mindCount++] = {txt, fromJarvis, millis()/1000};
+}
+
 // ─── CMD Keyboard (simple virtual) ──────────────────────────
 struct CmdKey { const char *label; int x,y,w,h; uint16_t col; };
 const char *AI_PROMPTS[]={
-  "وضعك؟","نكتة","حقيقة","وقت","فكرة","أسعدني","chaos"
+  "وضعك؟","نكتة","شعر","سر","تحفز","وقت","chaos"
 };
 #define AI_PROMPT_COUNT 7
+
+// الـ keyboard للـ AI tab
+const char *KB_ROWS[] = {
+  "1234567890",
+  "qwertyuiop",
+  "asdfghjkl",
+  "zxcvbnm<>"
+};
+#define KB_ROWS_COUNT 4
 
 // ─── Draw functions ──────────────────────────────────────────
 void drawTabs(){
@@ -621,6 +760,66 @@ void drawLogs(){
   }
 }
 
+// ─── Draw MIND (AI Brain tab) ─────────────────────────────────
+void drawMind(){
+  int y = CONTENT_Y + 2;
+  // Header
+  spr.fillRect(0,y,SCR_W,14,C_PANEL);
+  spr.setTextColor(C_GOLD); spr.setTextSize(1);
+  spr.setCursor(4,y+3); spr.print("JARVIS MIND");
+  spr.setTextColor(js.busy?C_YELLOW:C_EYE);
+  spr.setCursor(SCR_W-50,y+3); spr.print(js.busy?"thinking...":"ready");
+  y += 16;
+
+  // Chat messages area
+  int chatH = CONTENT_H - 60; // reserve bottom for input
+  int msgH  = 18;
+  int start = max(0, mindCount - chatH/msgH);
+  for(int i=start; i<mindCount && y < CONTENT_Y+chatH; i++){
+    bool jv = mindMsgs[i].fromJarvis;
+    uint16_t bg  = jv ? 0x0821 : 0x0404;
+    uint16_t col = jv ? C_EYE  : C_WHITE;
+    spr.fillRect(0,y,SCR_W,msgH,bg);
+    // Icon
+    spr.setTextColor(jv?C_EYE:C_DIM);
+    spr.setCursor(2,y+5); spr.print(jv?"J:":"U:");
+    // Text (wrap at ~44 chars)
+    spr.setTextColor(col);
+    String txt = mindMsgs[i].text;
+    if(txt.length()>44) txt = txt.substring(0,41)+"...";
+    spr.setCursor(16,y+5); spr.print(txt.c_str());
+    y += msgH;
+  }
+  if(!mindCount){
+    spr.setTextColor(C_DIM); spr.setTextSize(1);
+    spr.setCursor(10,CONTENT_Y+50);
+    spr.print("Touch a prompt button below");
+    spr.setCursor(10,CONTENT_Y+65);
+    spr.print("or type your message");
+  }
+
+  // Input box
+  int iy = STATUS_Y - 60;
+  spr.fillRect(0,iy,SCR_W,22,C_PANEL);
+  spr.drawRect(0,iy,SCR_W,22,C_GOLD);
+  spr.setTextColor(mindInput.length()?C_WHITE:C_DIM);
+  String disp = mindInput.length()?mindInput+"_":"اكتب سؤال...";
+  if(disp.length()>42) disp=disp.substring(disp.length()-42);
+  spr.setCursor(4,iy+7); spr.print(disp.c_str());
+
+  // Quick prompt buttons (2 rows, 4 cols)
+  int by = iy + 24;
+  for(int i=0;i<AI_PROMPT_COUNT&&i<8;i++){
+    int bx = 4 + (i%4)*78;
+    int byi = by + (i/4)*18;
+    spr.fillRoundRect(bx,byi,74,16,4,C_PANEL);
+    spr.drawRoundRect(bx,byi,74,16,4,C_GOLD);
+    spr.setTextColor(C_GOLD); spr.setTextSize(1);
+    int tw2 = strlen(AI_PROMPTS[i])*6;
+    spr.setCursor(bx+(74-tw2)/2,byi+4); spr.print(AI_PROMPTS[i]);
+  }
+}
+
 // ─── Render ──────────────────────────────────────────────────
 uint32_t lastFrame=0;
 void render(){
@@ -632,6 +831,8 @@ void render(){
     case T_WIFI: drawWifi(); break;
     case T_CMD:  drawCmd();  break;
     case T_LOGS: drawLogs(); break;
+    case T_MIND: drawMind(); break;
+    default: break;
   }
   drawStatusBar();
   spr.pushSprite(0,0);
@@ -735,6 +936,37 @@ void handleTouch(int tx, int ty){
       else logScroll=min(max(0,logCount-7),logScroll+1);
       break;
     }
+    case T_MIND: {
+      int iy = STATUS_Y - 60;
+      // Quick AI prompts
+      int by = iy + 24;
+      if(ty >= by && ty < by + 36){
+        int col = (tx-4)/78;
+        int row = (ty-by)/18;
+        int idx = row*4+col;
+        if(idx>=0 && idx<AI_PROMPT_COUNT){
+          addMind(AI_PROMPTS[idx], false);
+          sendAskAI(AI_PROMPTS[idx]);
+          addLog(String("AI ask: ")+AI_PROMPTS[idx], C_GOLD);
+        }
+      }
+      // Input box area - simulate keyboard (up/down = browse history)
+      if(ty >= iy && ty < iy+22){
+        // Backspace if right side
+        if(tx > SCR_W-30){
+          if(mindInput.length()) mindInput.remove(mindInput.length()-1);
+        }
+        // Send if far right
+        else if(tx > SCR_W-60){
+          if(mindInput.length()){
+            addMind(mindInput, false);
+            sendAskAI(mindInput);
+            mindInput = "";
+          }
+        }
+      }
+      break;
+    }
     default: break;
   }
 }
@@ -835,6 +1067,16 @@ void setup(){
   addLog("CONSOLE v2.0 booted!",C_GOLD);
   if(cfgPrimeIP.length()) addLog("PRIME: "+cfgPrimeIP,C_EYE);
 
+  // MQTT setup
+  mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+  mqttClient.setCallback(consoleMqttCallback);
+  mqttClient.setKeepAlive(30);
+  mqttClient.setBufferSize(512);
+  if(WiFi.status()==WL_CONNECTED){
+    addLog("MQTT connecting...",C_GOLD);
+    consoleMqttReconnect();
+  }
+
   // Boot tone
   tone(BUZZER, 440, 100); delay(120);
   tone(BUZZER, 660, 80);  delay(100);
@@ -847,12 +1089,15 @@ uint32_t lastTouchT = 0;
 
 void loop(){
   server.handleClient();
+  consoleMqttLoop();
 
-  // Fetch PRIME state كل 3 ثواني
+  // Fetch PRIME state كل 3 ثواني (HTTP فقط لو مو MQTT mode)
   uint32_t now=millis();
   if(now-lastFetch>3000){
     lastFetch=now;
-    fetchPrimeState();
+    if(!mqttRemoteMode || !mqttClient.connected()){
+      fetchPrimeState();
+    }
   }
 
   // Touch

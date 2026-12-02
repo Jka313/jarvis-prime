@@ -43,6 +43,7 @@
 #include <esp_wifi.h>
 #include <Update.h>
 #include <math.h>
+#include <PubSubClient.h>
 
 // ─── Fallback key (يُحقن من GitHub Secret GEMINI_KEY وقت البناء)
 #define DEFAULT_GEMINI_KEY ""
@@ -81,6 +82,22 @@ Preferences prefs;
 String cfgSsid, cfgPass, cfgKey, cfgModel, cfgName, cfgConsoleIP;
 String cfgCity = "Baghdad";   // للطقس
 int    cfgTZ   = 3;           // توقيت بغداد UTC+3
+
+// ─── MQTT (التواصل البعيد مع CONSOLE) ───────────────────────
+// HiveMQ Cloud مجاني — تقدر تغير للـ broker اللي تريد
+#define MQTT_HOST   "broker.hivemq.com"
+#define MQTT_PORT   1883
+#define MQTT_CLIENT "jarvis-prime"
+#define MQTT_TOPIC_CMD   "jarvis/cmd"       // يستقبل أوامر من CONSOLE
+#define MQTT_TOPIC_STATE "jarvis/state"     // ينشر حالته
+#define MQTT_TOPIC_REPLY "jarvis/reply"     // ينشر ردود AI
+#define MQTT_TOPIC_EVENT "jarvis/event"     // أحداث (chaos, victims, الخ)
+
+WiFiClient mqttWifiClient;
+PubSubClient mqtt(mqttWifiClient);
+uint32_t lastMqttReconnect = 0;
+uint32_t lastMqttPublish   = 0;
+bool mqttEnabled = true;
 
 // ─── شبكة ───────────────────────────────────────────────────
 WebServer server(80);
@@ -397,6 +414,94 @@ void pingConsole(){
   int code=h.GET(); h.end();
   consoleOnline=(code==200);
   if(consoleOnline) lastConsolePing=millis();
+}
+
+// ─── MQTT: التواصل البعيد (PRIME ↔ CONSOLE عبر الإنترنت) ────
+void mqttCallback(char *topic, byte *payload, unsigned int len){
+  // استقبال أوامر من CONSOLE عبر MQTT
+  String msg; msg.reserve(len+1);
+  for(unsigned int i=0;i<len;i++) msg+=(char)payload[i];
+
+  JsonDocument d;
+  if(deserializeJson(d,msg)) return;
+  String cmd = d["cmd"]|"";
+
+  if(cmd=="chaos_on")       { if(!chaosMode) startChaos(); }
+  else if(cmd=="chaos_off") { if(chaosMode) stopChaos(); }
+  else if(cmd=="wifi_scan") { WiFi.scanNetworks(true); }
+  else if(cmd=="bt_scan")   { /* trigger BT scan */ }
+  else if(cmd=="ask_ai")    { askAI(d["prompt"]|"ما وضعك يا جارفس؟"); }
+  else if(cmd=="mood")      { setMood(moodFromName(d["mood"]|"normal"),15000); }
+  else if(cmd=="deauth_start"){ /* handle */ }
+  else if(cmd=="deauth_stop") { stopDeauth(); }
+  else if(cmd=="ping")      {
+    // رد على الـ ping بالحالة الحالية
+    JsonDocument rep;
+    rep["online"]=true; rep["chaos"]=chaosMode;
+    rep["mood"]=MOOD_NAMES[mood]; rep["victims"]=victimCount;
+    String s; serializeJson(rep,s);
+    mqtt.publish(MQTT_TOPIC_STATE, s.c_str());
+  }
+}
+
+void mqttPublishState(){
+  if(!mqtt.connected()) return;
+  JsonDocument d;
+  d["online"]  = true;
+  d["chaos"]   = chaosMode;
+  d["mood"]    = MOOD_NAMES[mood];
+  d["victims"] = victimCount;
+  d["mem"]     = ESP.getFreeHeap()/1024;
+  d["time"]    = clockStr();
+  d["uptime"]  = uptimeStr();
+  d["spam"]    = stats.spamSent;
+  d["reply"]   = aiLastReply.length()>80?aiLastReply.substring(0,80):aiLastReply;
+  String s; serializeJson(d,s);
+  mqtt.publish(MQTT_TOPIC_STATE, s.c_str(), true); // retained
+}
+
+void mqttPublishReply(const String &reply, const String &screen){
+  if(!mqtt.connected()) return;
+  JsonDocument d;
+  d["event"]  = "ai_reply";
+  d["reply"]  = reply.length()>200?reply.substring(0,200):reply;
+  d["screen"] = screen;
+  d["mood"]   = MOOD_NAMES[mood];
+  String s; serializeJson(d,s);
+  mqtt.publish(MQTT_TOPIC_REPLY, s.c_str());
+}
+
+void mqttPublishEvent(const String &ev, const String &data){
+  if(!mqtt.connected()) return;
+  JsonDocument d;
+  d["event"] = ev; d["data"] = data;
+  d["chaos"] = chaosMode; d["mood"] = MOOD_NAMES[mood];
+  String s; serializeJson(d,s);
+  mqtt.publish(MQTT_TOPIC_EVENT, s.c_str());
+}
+
+void mqttReconnect(){
+  if(WiFi.status()!=WL_CONNECTED||apMode) return;
+  if(mqtt.connect(MQTT_CLIENT)){
+    mqtt.subscribe(MQTT_TOPIC_CMD); // يستقبل الأوامر
+    mqttPublishState();
+  }
+}
+
+void mqttLoop(){
+  if(!mqttEnabled) return;
+  uint32_t now=millis();
+  if(!mqtt.connected()&&now-lastMqttReconnect>10000){
+    lastMqttReconnect=now;
+    mqttReconnect();
+  }
+  if(mqtt.connected()){
+    mqtt.loop();
+    if(now-lastMqttPublish>5000){ // نشر الحالة كل 5 ثواني
+      lastMqttPublish=now;
+      mqttPublishState();
+    }
+  }
 }
 
 // ─── BLE Scan Callbacks ───────────────────────────────────────
@@ -1038,7 +1143,9 @@ void aiTask(void*){
         // إشعار CONSOLE
         if(cfgConsoleIP.length()){
           JsonDocument d;
-          d["event"]="ai_reply"; d["data"]=consoleMsg.length()?consoleMsg:asciiOnly(reply).substring(0,40);
+          // أرسل الرد الكامل للـ CONSOLE (مقطوع بـ 120 حرف للعرض)
+          String fullReply = reply.length()>120 ? reply.substring(0,117)+"..." : reply;
+          d["event"]="ai_reply"; d["data"]=consoleMsg.length()?consoleMsg:asciiOnly(fullReply);
           d["mood"]=m; d["chaos"]=chaos; d["victims"]=victimCount;
           d["reply"]=reply; d["screen"]=aiLastScreen;
           String b; serializeJson(d,b);
@@ -1047,6 +1154,8 @@ void aiTask(void*){
           h.addHeader("Content-Type","application/json");
           h.POST(b); h.end();
         }
+        // نشر رد الـ AI عبر MQTT (للـ CONSOLE البعيد)
+        mqttPublishReply(reply, aiLastScreen);
       } else {
         setMood(M_SAD,8000);
         String msg=(err=="no_key")?"No key. Open jarvis.local/settings":"AI error: "+asciiOnly(err).substring(0,70);
@@ -1633,6 +1742,15 @@ void setup(){
   }
 
   setupRoutes(); server.begin();
+
+  // MQTT setup
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setKeepAlive(30);
+  mqtt.setBufferSize(512);
+  if(WiFi.status()==WL_CONNECTED && !apMode){
+    mqttReconnect();
+  }
 }
 
 // ─── Loop ─────────────────────────────────────────────────────
@@ -1656,6 +1774,9 @@ void loop(){
 
   if(chaosMode) chaosTick();
   if(deauthRunning) deauthTick();
+
+  // MQTT loop (التواصل البعيد)
+  mqttLoop();
 
   // جمع WiFi scan results
   if(now-lastScanCollect>1000){ lastScanCollect=now; collectWifiScan(); }
