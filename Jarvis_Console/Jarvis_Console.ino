@@ -380,9 +380,33 @@ void startAP(){
 void consoleMqttCallback(char *topic, byte *payload, unsigned int len){
   String msg;
   for(unsigned int i=0;i<len;i++) msg+=(char)payload[i];
+  String topicStr(topic);
   JsonDocument d;
   if(deserializeJson(d,msg)) return;
   String ev = d["event"]|"";
+
+  // ─── jarvis/victims — قائمة ضحايا BLE من PRIME ─────────────
+  if(topicStr=="jarvis/victims"){
+    victimCount=0;
+    JsonArray arr = d["list"].as<JsonArray>();
+    for(JsonObject v : arr){
+      if(victimCount>=VICTIM_MAX) break;
+      victims[victimCount++]={
+        v["n"].as<String>(),
+        v["a"].as<String>(),
+        v["r"].as<int>(),
+        v["t"].as<int>()
+      };
+    }
+    addLog("BT sync: "+String(victimCount)+" victims",C_PINK);
+    return;
+  }
+  // ─── jarvis/mood — sync مزاج PRIME ──────────────────────────
+  if(topicStr=="jarvis/mood"){
+    if(d["mood"].is<const char*>()) js.mood=d["mood"].as<String>();
+    if(d["chaos"].is<bool>()) js.chaos=d["chaos"].as<bool>();
+    return;
+  }
 
   // Update state from MQTT
   js.console_online = true;
@@ -454,7 +478,9 @@ void consoleMqttReconnect(){
     mqttClient.subscribe(MQTT_TOPIC_STATE);
     mqttClient.subscribe(MQTT_TOPIC_REPLY);
     mqttClient.subscribe(MQTT_TOPIC_EVENT);
-    addLog("MQTT connected",C_GREEN);
+    mqttClient.subscribe("jarvis/victims"); // قائمة ضحايا BLE من PRIME (v5)
+    mqttClient.subscribe("jarvis/mood");    // sync المزاج (v5)
+    addLog("MQTT v5 connected", C_GREEN);
     mqttRemoteMode = true;
   }
 }

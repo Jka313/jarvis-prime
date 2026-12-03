@@ -90,10 +90,12 @@ int    cfgTZ   = 3;           // توقيت بغداد UTC+3
 #define MQTT_HOST   "broker.hivemq.com"
 #define MQTT_PORT   1883
 #define MQTT_CLIENT "jarvis-prime"
-#define MQTT_TOPIC_CMD   "jarvis/cmd"       // يستقبل أوامر من CONSOLE
-#define MQTT_TOPIC_STATE "jarvis/state"     // ينشر حالته
-#define MQTT_TOPIC_REPLY "jarvis/reply"     // ينشر ردود AI
-#define MQTT_TOPIC_EVENT "jarvis/event"     // أحداث (chaos, victims, الخ)
+#define MQTT_TOPIC_CMD     "jarvis/cmd"       // يستقبل أوامر من CONSOLE
+#define MQTT_TOPIC_STATE   "jarvis/state"     // ينشر حالته
+#define MQTT_TOPIC_REPLY   "jarvis/reply"     // ينشر ردود AI
+#define MQTT_TOPIC_EVENT   "jarvis/event"     // أحداث (chaos, victims, الخ)
+#define MQTT_TOPIC_VICTIMS "jarvis/victims"   // قائمة الضحايا للـ CONSOLE (v5)
+#define MQTT_TOPIC_MOOD    "jarvis/mood"      // sync المزاج مع CONSOLE (v5)
 
 WiFiClient mqttWifiClient;
 PubSubClient mqtt(mqttWifiClient);
@@ -277,10 +279,130 @@ void pollBtn(Btn &b, bool left);
 void pollBoth();
 void onShort(bool left);
 void onLong(bool left);
+void mqttPublishMood();
+void sseSend(const String &event, const String &data);
+String macVendor(const String &addr);
+void mqttPublishVictims();
 
 // ─── CONSOLE Protocol ─────────────────────────────────────────
 bool consoleOnline = false;
 uint32_t lastConsolePing = 0;
+
+// ─── SSE (Server-Sent Events) — بديل WebSocket للبث الفوري ───
+// كل client يحتفظ بـ WiFiClient حتى يرسل له الأحداث
+#define SSE_MAX_CLIENTS 3
+struct SseClient {
+  WiFiClient client;
+  bool       active = false;
+  uint32_t   lastPing = 0;
+};
+SseClient sseClients[SSE_MAX_CLIENTS];
+uint32_t sseLastPush = 0;   // آخر push للحالة
+
+void sseSend(const String &event, const String &data) {
+  for (int i = 0; i < SSE_MAX_CLIENTS; i++) {
+    if (!sseClients[i].active) continue;
+    if (!sseClients[i].client.connected()) { sseClients[i].active = false; continue; }
+    sseClients[i].client.print("event: ");
+    sseClients[i].client.println(event);
+    sseClients[i].client.print("data: ");
+    sseClients[i].client.println(data);
+    sseClients[i].client.println();
+  }
+}
+
+void ssePushState() {
+  JsonDocument d;
+  xSemaphoreTake(aiLock, portMAX_DELAY);
+  d["busy"]   = (bool)aiBusy;
+  d["seq"]    = aiSeq;
+  d["reply"]  = aiLastReply;
+  d["screen"] = aiLastScreen;
+  d["error"]  = aiError;
+  xSemaphoreGive(aiLock);
+  d["mood"]   = MOOD_NAMES[mood];
+  d["time"]   = clockStr();
+  d["chaos"]  = chaosMode;
+  d["uptime"] = uptimeStr();
+  d["mem"]    = histCount;
+  JsonArray va = d["victims"].to<JsonArray>();
+  for (int i = 0; i < victimCount; i++) {
+    JsonObject v = va.add<JsonObject>();
+    v["name"] = victims[i].name;
+    v["addr"] = victims[i].addr;
+    v["rssi"] = victims[i].rssi;
+    v["type"] = victims[i].type;
+  }
+  JsonArray wa = d["wifi"].to<JsonArray>();
+  for (int i = 0; i < wifiNetCount; i++) {
+    JsonObject w = wa.add<JsonObject>();
+    w["ssid"] = wifiNets[i].ssid;
+    w["rssi"] = wifiNets[i].rssi;
+    w["ch"]   = wifiNets[i].ch;
+    w["enc"]  = wifiNets[i].enc;
+  }
+  String s; serializeJson(d, s);
+  sseSend("state", s);
+}
+
+void sseLoop() {
+  uint32_t now = millis();
+  // ping كل 25 ثانية للحفاظ على الاتصال
+  for (int i = 0; i < SSE_MAX_CLIENTS; i++) {
+    if (!sseClients[i].active) continue;
+    if (!sseClients[i].client.connected()) { sseClients[i].active = false; continue; }
+    if (now - sseClients[i].lastPing > 25000) {
+      sseClients[i].client.print(": ping\n\n");
+      sseClients[i].lastPing = now;
+    }
+  }
+  // push حالة كل 1.5 ثانية
+  if (now - sseLastPush > 1500) {
+    sseLastPush = now;
+    bool anyActive = false;
+    for (int i = 0; i < SSE_MAX_CLIENTS; i++) if (sseClients[i].active) { anyActive = true; break; }
+    if (anyActive) ssePushState();
+  }
+}
+
+// ─── BLE Vendor Lookup (أول 3 bytes من MAC) ──────────────────
+struct MacVendor { const char *prefix; const char *name; };
+// قائمة مختصرة للشركات الشائعة
+static const MacVendor MAC_VENDORS[] = {
+  {"4C:00:", "Apple"},   {"E8:FF:", "Apple"},   {"F0:18:", "Apple"},
+  {"D8:96:", "Apple"},   {"A4:C3:", "Apple"},   {"00:17:", "Apple"},
+  {"78:67:", "Apple"},   {"3C:22:", "Apple"},   {"60:F4:", "Apple"},
+  {"8C:85:", "Apple"},   {"00:50:", "Apple"},
+  {"00:1A:", "Samsung"}, {"8C:71:", "Samsung"}, {"A4:EB:", "Samsung"},
+  {"34:BE:", "Samsung"}, {"0C:71:", "Samsung"}, {"78:1D:", "Samsung"},
+  {"58:00:", "Samsung"}, {"E4:40:", "Samsung"},
+  {"00:15:", "Xiaomi"},  {"64:9E:", "Xiaomi"},  {"28:6C:", "Xiaomi"},
+  {"DC:2C:", "Xiaomi"},  {"00:9E:", "Xiaomi"},
+  {"00:0A:", "Huawei"},  {"58:2A:", "Huawei"},  {"38:9C:", "Huawei"},
+  {"A0:08:", "Huawei"},  {"00:46:", "Huawei"},
+  {"00:1B:", "Sony"},    {"5C:F3:", "Sony"},     {"00:04:", "Sony"},
+  {"00:19:", "LG"},      {"78:5D:", "LG"},       {"DC:08:", "LG"},
+  {"34:14:", "OnePlus"}, {"00:12:", "OnePlus"},
+  {"60:AB:", "Google"},  {"F4:F5:", "Google"},   {"54:60:", "Google"},
+  {"00:3A:", "OPPO"},    {"94:65:", "OPPO"},
+  {"24:4B:", "Nokia"},   {"00:21:", "Nokia"},
+  {"00:11:", "Windows"}, {"00:50:F2", "Microsoft"},
+  {nullptr, nullptr}
+};
+
+String macVendor(const String &addr) {
+  // addr format: "aa:bb:cc:dd:ee:ff"
+  String prefix = addr.substring(0, 6);
+  prefix.toUpperCase();
+  // بدّل - بـ : لو الفورمات مختلف
+  prefix.replace("-", ":");
+  for (int i = 0; MAC_VENDORS[i].prefix; i++) {
+    String p = String(MAC_VENDORS[i].prefix);
+    p.toUpperCase();
+    if (prefix.startsWith(p.substring(0, 5))) return String(MAC_VENDORS[i].name);
+  }
+  return "Unknown";
+}
 
 // ─── Helpers ─────────────────────────────────────────────────
 void touch(){ lastActivity=millis(); }
@@ -482,10 +604,35 @@ void mqttPublishEvent(const String &ev, const String &data){
   mqtt.publish(MQTT_TOPIC_EVENT, s.c_str());
 }
 
+// نشر قائمة الضحايا عبر MQTT للـ CONSOLE (v5)
+void mqttPublishVictims(){
+  if(!mqtt.connected()) return;
+  JsonDocument d;
+  d["count"] = victimCount;
+  JsonArray va = d["list"].to<JsonArray>();
+  for(int i=0;i<min(victimCount,20);i++){
+    JsonObject v = va.add<JsonObject>();
+    v["n"] = victims[i].name.substring(0,20);
+    v["a"] = victims[i].addr.substring(0,17);
+    v["r"] = victims[i].rssi;
+    v["t"] = victims[i].type;
+    v["v"] = macVendor(victims[i].addr).substring(0,12);
+  }
+  String s; serializeJson(d,s);
+  mqtt.publish(MQTT_TOPIC_VICTIMS, s.c_str());
+}
+
+// نشر تغيير المزاج عبر MQTT (sync مع CONSOLE)
+void mqttPublishMood(){
+  if(!mqtt.connected()) return;
+  String s = "{\"mood\":\"" + String(MOOD_NAMES[mood]) + "\",\"chaos\":" + String(chaosMode?"true":"false") + "}";
+  mqtt.publish(MQTT_TOPIC_MOOD, s.c_str());
+}
+
 void mqttReconnect(){
   if(WiFi.status()!=WL_CONNECTED||apMode) return;
   if(mqtt.connect(MQTT_CLIENT)){
-    mqtt.subscribe(MQTT_TOPIC_CMD); // يستقبل الأوامر
+    mqtt.subscribe(MQTT_TOPIC_CMD);  // يستقبل الأوامر من CONSOLE
     mqttPublishState();
   }
 }
@@ -538,6 +685,9 @@ class BtCallbacks : public NimBLEScanCallbacks {
       victims[victimCount++]={d->getName().c_str(),addr,d->getRSSI(),millis(),type};
       stats.totalVictims++;
       totalVictimsSeen++;
+      // push فوري عبر SSE
+      String vendor = macVendor(addr);
+      sseSend("victim", "{\"addr\":\""+addr+"\",\"rssi\":"+String(d->getRSSI())+",\"type\":"+String(type)+",\"vendor\":\""+vendor+"\"}");
     }
     // تنبيه proximity لأجهزة معروفة
     for(int i=0;i<knownCount;i++){
@@ -685,6 +835,7 @@ void chaosTick(){
     lastCN=now;
     notifyConsole("chaos_tick",
       String(victimCount)+" BT | SPAM:"+String(stats.spamSent)+" | AP:"+String(CHAOS_SSIDS[chaosSsidIdx]).substring(0,15));
+    mqttPublishVictims(); // تصدير قائمة الضحايا للـ CONSOLE عبر MQTT
   }
 }
 
@@ -932,22 +1083,47 @@ void drawWifiPanel(){
 
 void drawChaosStats(){
   gfx->setTextSize(1);gfx->setTextColor(C_EYE);
-  gfx->setCursor(4,14);gfx->print("CHAOS STATS");
-  int y=28;
+  gfx->setCursor(4,14);gfx->print("CHAOS ANALYTICS v2");
+  int y=27;
+
+  // ─── ASCII Bar Chart: Apple / Android / Windows ───────────
+  int total=stats.appleHits+stats.androidHits+stats.windowsHits;
+  if(total>0){
+    int bw=SCR_W-80; // عرض الـ bar
+    struct { const char *label; int val; uint16_t col; } bars[]={
+      {" Apple", stats.appleHits,   C_WHITE},
+      {"Droid", stats.androidHits, C_GREEN},
+      {"  Win", stats.windowsHits, C_BLUE},
+    };
+    for(auto &b:bars){
+      int len=max(2,(int)(bw*b.val/max(1,total)));
+      gfx->setTextColor(C_DIM);gfx->setCursor(4,y);gfx->print(b.label);
+      gfx->fillRect(46,y,len,7,b.col);
+      gfx->setTextColor(b.col);gfx->setCursor(48+len,y);gfx->print(b.val);
+      y+=10;
+    }
+    y+=3;
+  }
+
+  // ─── Stats rows ───────────────────────────────────────────
   auto row=[&](const char *k,const String &v,uint16_t col=C_WHITE){
+    if(y>SCR_H-14) return;
     gfx->setTextColor(C_DIM);gfx->setCursor(4,y);gfx->print(k);
-    gfx->setTextColor(col);gfx->setCursor(90,y);gfx->print(v);y+=11;
+    gfx->setTextColor(col);gfx->setCursor(100,y);gfx->print(v);y+=11;
   };
-  row("Victims:",    String(stats.totalVictims), C_RED);
-  row("Apple hits:", String(stats.appleHits), C_WHITE);
-  row("Android:",    String(stats.androidHits), C_GREEN);
-  row("Windows:",    String(stats.windowsHits), C_BLUE);
-  row("SPAM sent:",  String(stats.spamSent), C_ORANGE);
-  row("SSID rots:",  String(stats.ssidRotations), C_YELLOW);
-  row("WiFi found:", String(stats.wifiNetsSeen), C_CYAN);
+  row("Victims:",   String(stats.totalVictims), C_RED);
+  row("SPAM sent:", String(stats.spamSent),     C_ORANGE);
+  row("SSID rots:", String(stats.ssidRotations),C_YELLOW);
+  row("WiFi nets:", String(stats.wifiNetsSeen), C_CYAN);
   if(chaosStartTime){
     uint32_t sec=(millis()-chaosStartTime)/1000;
     row("Session:",String(sec)+"s", C_PURPLE);
+  }
+  // Vendor info لأحدث ضحية
+  if(victimCount>0){
+    String v=macVendor(victims[victimCount-1].addr);
+    gfx->setTextColor(C_GOLD);gfx->setCursor(4,SCR_H-12);
+    gfx->print("Last: ");gfx->print(v.length()?v:"Unknown");
   }
 }
 
@@ -1177,84 +1353,191 @@ bool askAI(const String &prompt){
   touch(); bubbleUntil=0; aiBusy=true; return true;
 }
 
-// ─── Web UI ───────────────────────────────────────────────────
+// ─── Web UI v5.0 — SSE + Tabs + Vendor Lookup ────────────────
 const char PAGE_HEAD[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="ar" dir="rtl">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>JARVIS v4.0 GENESIS</title><style>
-:root{--c:#00e5ff;--a:#ff9f1a;--b:#06090d;--p:#0d1520;--t:#ddeeff;--d:#5a7080;--r:#ff3030;--g:#00cc44;--gold:#ffd700}
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:system-ui,Tahoma,sans-serif;background:var(--b);color:var(--t);min-height:100vh;padding-bottom:40px}
-.w{max-width:600px;margin:auto;padding:14px}
-h1{font-size:20px;letter-spacing:3px;color:var(--c);text-align:center;padding:12px 0 2px;direction:ltr}
-.sub{text-align:center;color:var(--d);font-size:12px;margin-bottom:12px}
-.card{background:var(--p);border:1px solid #15283a;border-radius:16px;padding:12px;margin-bottom:10px}
-input,select{width:100%;padding:11px;border-radius:10px;border:1px solid #1e3040;background:#080f18;color:var(--t);font-size:15px;margin:4px 0;outline:none}
-button{padding:10px 14px;border:0;border-radius:10px;background:var(--c);color:#001;font-weight:700;font-size:14px;cursor:pointer;transition:opacity .2s}
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>JARVIS v5.0</title><style>
+:root{--c:#00e5ff;--a:#ff9f1a;--b:#06090d;--p:#0d1520;--t:#ddeeff;--d:#5a7080;--r:#ff3030;--g:#00cc44;--gold:#ffd700;--pu:#8833ff}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{font-family:system-ui,Tahoma,sans-serif;background:var(--b);color:var(--t);min-height:100dvh;overflow-x:hidden}
+.w{max-width:600px;margin:auto;padding:0 10px 60px}
+/* Header */
+.hdr{display:flex;align-items:center;justify-content:space-between;padding:10px 10px 6px;position:sticky;top:0;background:var(--b);z-index:50;border-bottom:1px solid #101e2a}
+.hdr h1{font-size:18px;letter-spacing:2px;color:var(--c);direction:ltr}
+.hdr .st{font-size:11px;color:var(--d)}
+.hdr .dot{width:8px;height:8px;border-radius:50%;background:var(--g);display:inline-block;margin-left:4px}
+.hdr .dot.off{background:var(--r)}
+/* Tabs */
+.tabs{display:flex;gap:2px;padding:6px 0 4px;overflow-x:auto;scrollbar-width:none;position:sticky;top:48px;background:var(--b);z-index:40}
+.tabs::-webkit-scrollbar{display:none}
+.tab{padding:6px 14px;border-radius:20px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;border:none;background:#111d28;color:var(--d);transition:all .2s}
+.tab.active{background:var(--c);color:#001}
+/* Cards */
+.card{background:var(--p);border:1px solid #15283a;border-radius:14px;padding:11px;margin-bottom:8px}
+input,select{width:100%;padding:10px;border-radius:9px;border:1px solid #1e3040;background:#080f18;color:var(--t);font-size:15px;margin:3px 0;outline:none}
+button{padding:9px 13px;border:0;border-radius:9px;background:var(--c);color:#001;font-weight:700;font-size:13px;cursor:pointer;transition:.15s}
 button.g{background:#182535;color:var(--t);border:1px solid #24364a}
 button.r{background:var(--r);color:#fff}
 button.o{background:#e06000;color:#fff}
-button.pu{background:#5500aa;color:#fff}
-button:disabled{opacity:.4;cursor:default}
-label{font-size:12px;color:var(--d)}
-#log{height:36vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:4px 0}
-.m{padding:9px 12px;border-radius:14px;max-width:90%;line-height:1.6;white-space:pre-wrap;word-wrap:break-word;font-size:14px}
+button.pu{background:var(--pu);color:#fff}
+button:active{opacity:.7}
+label{font-size:11px;color:var(--d)}
+/* Chat */
+#log{height:40vh;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding:4px 0}
+.m{padding:9px 12px;border-radius:13px;max-width:88%;line-height:1.6;white-space:pre-wrap;word-wrap:break-word;font-size:14px}
 .u{align-self:flex-start;background:#152535;border:1px solid #1e3a50}
 .j{align-self:flex-end;background:#0d1f2e;border:1px solid #1a3040}
 .e{align-self:center;color:#ff5555;font-size:12px}
-.row{display:flex;gap:7px;flex-wrap:wrap}
+.row{display:flex;gap:6px;flex-wrap:wrap}
 .row input{flex:1;min-width:0}
-.moods{display:flex;flex-wrap:wrap;gap:5px}
-.moods button{flex:1 1 calc(20% - 4px);font-size:15px;padding:8px}
-.section-title{font-size:11px;color:var(--d);letter-spacing:2px;text-transform:uppercase;margin:8px 0 4px}
-.stat{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #111d28}
+/* Victims */
+.victim{padding:7px 10px;border-radius:9px;background:#0a1620;margin:3px 0;font-size:12px}
+.victim .vrow{display:flex;justify-content:space-between;align-items:center}
+.victim .vendor{font-size:10px;color:var(--d);margin-top:2px}
+.bar{height:4px;border-radius:2px;margin-bottom:4px}
+/* WiFi */
+.wifi-row{padding:5px 9px;border-radius:7px;background:#0a1620;margin:2px 0;font-size:12px;display:flex;align-items:center;gap:8px}
+.wifi-bar{width:40px;height:4px;border-radius:2px;flex-shrink:0}
+/* Controls */
+.moods{display:flex;flex-wrap:wrap;gap:4px}
+.moods button{flex:1 1 calc(20% - 4px);font-size:16px;padding:7px}
+.section-title{font-size:10px;color:var(--d);letter-spacing:2px;text-transform:uppercase;margin:8px 0 4px}
+.stat{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #111d28}
 .stat span{color:var(--c)}
-.victim{padding:5px 8px;border-radius:8px;background:#0a1620;margin:3px 0;font-size:12px}
-.bar{height:5px;border-radius:3px;margin-bottom:3px}
-.wifi-row{padding:4px 8px;border-radius:6px;background:#0a1620;margin:2px 0;font-size:12px}
-.badge{display:inline-block;padding:2px 7px;border-radius:12px;font-size:11px;font-weight:bold}
-.chaos-banner{background:#1a0005;border:2px solid var(--r);border-radius:12px;padding:8px;text-align:center;animation:blink 1s infinite;margin-bottom:8px;font-size:14px;color:var(--r);font-weight:bold}
+/* Chaos banner */
+.chaos-banner{background:#1a0005;border:2px solid var(--r);border-radius:11px;padding:8px;text-align:center;animation:blink 1s infinite;margin-bottom:8px;font-size:13px;color:var(--r);font-weight:bold}
 @keyframes blink{0%,100%{border-color:var(--r)}50%{border-color:#ff7700}}
-.mood-bar{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--c),var(--gold));margin:4px 0;transition:width .5s}
+/* SSE status */
+.sse-dot{width:7px;height:7px;border-radius:50%;background:var(--g);display:inline-block;vertical-align:middle;margin-right:4px}
+.sse-dot.disconn{background:var(--r)}
 a{color:var(--c);text-decoration:none}
 .tip{font-size:11px;color:var(--d);margin-top:4px}
-</style></head><body><div class="w">
-<h1>⬡ J.A.R.V.I.S ⬡</h1>
-<div class="sub">v4.0 GENESIS ULTRA — <a href="/settings">الإعدادات</a> | <a href="/stats">الإحصائيات</a></div>
+/* Tabs content */
+.tabpane{display:none}.tabpane.active{display:block}
+/* Vendor badge */
+.vbadge{font-size:9px;padding:1px 5px;border-radius:8px;background:#1a3040;color:var(--c);margin-right:4px}
+</style></head><body>
+<div class="hdr">
+  <h1>⬡ JARVIS ⬡</h1>
+  <div class="st"><span class="sse-dot" id="ssedot"></span><span id="ssestat">جاري الاتصال...</span></div>
+</div>
+<div class="tabs" id="tabbar" style="display:none"></div>
+<div class="w" id="main">
 )HTML";
 
-const char PAGE_CHAT[] PROGMEM = R"HTML(
-<div id="chaos-banner" class="chaos-banner" style="display:none">🔴 CHAOS MODE v4.0 — BLE SPAM نشط + WiFi فوضى!</div>
-<div class="card"><div id="log"></div></div>
+// PAGE_CHAT مدمج مع PAGE_HEAD — الصفحة الرئيسية الجديدة
+const char PAGE_MAIN[] PROGMEM = R"HTML(
+<script>
+// ═══════════════ JARVIS v5.0 UI ═══════════════
+const TABS=[
+  {id:'chat',   icon:'💬', label:'Chat'},
+  {id:'victims',icon:'📡', label:'BLE'},
+  {id:'wifi',   icon:'📶', label:'WiFi'},
+  {id:'ctrl',   icon:'🎮', label:'Control'},
+  {id:'info',   icon:'ℹ️',  label:'Info'}
+];
+let curTab='chat', seq=-1, busy=false, state={};
+
+// ── Build tabs ──
+function buildTabs(){
+  const tb=document.getElementById('tabbar');
+  tb.innerHTML=TABS.map(t=>`<button class="tab${t.id===curTab?' active':''}" onclick="switchTab('${t.id}')">${t.icon} ${t.label}</button>`).join('');
+}
+
+function switchTab(id){
+  curTab=id; buildTabs(); renderCurrent();
+}
+
+// ── Tab renderers ──
+function renderCurrent(){
+  const m=document.getElementById('main');
+  if(curTab==='chat')    m.innerHTML=renderChat();
+  else if(curTab==='victims') m.innerHTML=renderVictims();
+  else if(curTab==='wifi') m.innerHTML=renderWifi();
+  else if(curTab==='ctrl') m.innerHTML=renderCtrl();
+  else if(curTab==='info') m.innerHTML=renderInfo();
+  afterRender();
+}
+
+function sigColor(r){const p=Math.max(0,Math.min(100,(r+100)*2));return p>60?'#00cc44':p>30?'#ffdd00':'#ff3030'}
+function sigBar(r,w=50){const p=Math.max(0,Math.min(100,(r+100)*2));return `<div class="bar" style="width:${p*w/100}px;background:${sigColor(r)}"></div>`}
+function typeIcon(t){return t==1?'🍎':t==2?'🤖':t==3?'🪟':'📱'}
+
+// ── Chat ──
+let chatLog=[];
+function renderChat(){
+  return `
+<div class="chaos-banner" id="cb" style="${state.chaos?'':'display:none'}">🔴 CHAOS MODE — BLE SPAM نشط!</div>
+<div class="card"><div id="log">${chatLog.map(m=>`<div class="m ${m.c}">${esc(m.t)}</div>`).join('')}</div></div>
 <div class="card">
-  <div class="row" style="margin-bottom:8px">
+  <div class="row" style="margin-bottom:6px">
     <input id="q" placeholder="احچي ويه جارفس..." autocomplete="off">
     <button id="sb" onclick="send()">↑</button>
   </div>
-  <div class="tip">جرب: وقت | نكتة | حقيقة | فكرة | chaos | وضعي</div>
-</div>
+  <div class="tip">جرب: وقت | نكتة | حقيقة | chaos | وضعي</div>
+</div>`;
+}
+function addMsg(cls,txt){chatLog.push({c:cls,t:txt});if(chatLog.length>60)chatLog.shift();if(curTab==='chat'){const l=document.getElementById('log');if(l){const d=document.createElement('div');d.className='m '+cls;d.textContent=txt;l.appendChild(d);l.scrollTop=1e9;}} }
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
+
+// ── BLE Victims ──
+function renderVictims(){
+  const v=state.victims||[];
+  return `
 <div class="card">
-  <div class="section-title">تحكم سريع</div>
+  <div class="section-title">ضحايا البلوتوث <span style="color:var(--r)">${v.length}</span></div>
+  ${v.length?v.slice(0,30).map(v=>`
+  <div class="victim">
+    ${sigBar(v.rssi,60)}
+    <div class="vrow">
+      <span>${typeIcon(v.type)} <span class="vbadge">${v.vendor||''}</span>${esc(v.name||v.addr)}</span>
+      <span style="color:var(--d)">${v.rssi}dBm</span>
+    </div>
+    <div class="vendor">${v.addr}</div>
+  </div>`).join(''):'<div style="color:var(--d);padding:8px">لا ضحايا — فعّل CHAOS MODE</div>'}
+</div>`;
+}
+
+// ── WiFi ──
+function renderWifi(){
+  const w=state.wifi||[];
+  return `
+<div class="card">
+  <div class="section-title" style="margin-bottom:6px">شبكات WiFi <span style="color:var(--c)">${w.length}</span>
+    <button class="g" style="float:left;padding:4px 10px;font-size:11px" onclick="wifiScan()">📡 Scan</button>
+  </div>
+  <div id="wflist">
+  ${w.length?w.map(n=>{const p=Math.max(0,Math.min(100,(n.rssi+100)*2));return`
+  <div class="wifi-row">
+    <div class="wifi-bar" style="background:${sigColor(n.rssi)};width:${p*0.4}px;height:4px;border-radius:2px"></div>
+    ${n.enc?'🔒':'🔓'} <b>${esc(n.ssid||'(hidden)')}</b>
+    <span style="color:var(--d);margin-left:auto">ch${n.ch} ${n.rssi}dBm</span>
+    <button class="g" style="padding:2px 7px;font-size:10px;margin-left:4px" onclick="deauth('${n.bssid||''}',${n.ch})">⚡</button>
+  </div>`}).join(''):'<div style="color:var(--d);padding:8px">اضغط Scan للبحث</div>'}
+  </div>
+</div>`;
+}
+
+// ── Control ──
+function renderCtrl(){
+  return `
+<div class="card">
+  <div class="section-title">CHAOS Control</div>
   <div class="row" style="margin-bottom:8px">
-    <button class="r" onclick="chaos(true)">😈 CHAOS</button>
-    <button class="g" onclick="chaos(false)">😇 إيقاف</button>
-    <button class="o" onclick="wifiScan()">📡 WiFi Scan</button>
-    <button class="pu" onclick="clearMem()">🧠 مسح الذاكرة</button>
+    <button class="r" style="flex:1" onclick="chaos(true)">😈 CHAOS ON</button>
+    <button class="g" style="flex:1" onclick="chaos(false)">😇 OFF</button>
   </div>
-  <div class="row" style="margin-bottom:6px">
-    <label style="width:100%">BLE SPAM Target:</label>
-    <select id="spamType" onchange="setSpam(this.value)">
-      <option value="0">🍎 Apple — AirDrop Popup</option>
-      <option value="1">🤖 Android — Fast Pair</option>
-      <option value="2">🪟 Windows — Swift Pair</option>
-      <option value="3" selected>🔥 الكل — دور</option>
-    </select>
+  <div class="row" style="margin-bottom:8px">
+    <button class="o" style="flex:1" onclick="wifiScan()">📡 WiFi Scan</button>
+    <button class="pu" style="flex:1" onclick="clearMem()">🧠 مسح الذاكرة</button>
   </div>
-</div>
-<div class="card">
-  <div class="section-title">ضحايا البلوتوث <span id="vtc" style="color:var(--r)">0</span></div>
-  <div id="victims">لا ضحايا بعد...</div>
-  <div class="section-title" style="margin-top:8px">شبكات WiFi <span id="wfc" style="color:var(--c)">0</span></div>
-  <div id="wifilist">اضغط 📡 للمسح</div>
+  <label>BLE SPAM Target:</label>
+  <select id="spamType" onchange="setSpam(this.value)">
+    <option value="0">🍎 Apple — AirDrop Popup</option>
+    <option value="1">🤖 Android — Fast Pair</option>
+    <option value="2">🪟 Windows — Swift Pair</option>
+    <option value="3" selected>🔥 الكل — دور</option>
+  </select>
 </div>
 <div class="card">
   <div class="section-title">مشاعر العيون</div>
@@ -1271,72 +1554,149 @@ const char PAGE_CHAT[] PROGMEM = R"HTML(
     <button class="g" onclick="mood('normal')">😐</button>
   </div>
   <div class="row" style="margin-top:8px">
-    <input id="saytxt" placeholder="نص على الشاشة (English/عربي)">
+    <input id="saytxt" placeholder="نص على الشاشة...">
     <button class="g" onclick="say()">اعرض</button>
   </div>
+</div>`;
+}
+
+// ── Info ──
+function renderInfo(){
+  const s=state;
+  return `
+<div class="card">
+  <div class="section-title">حالة JARVIS</div>
+  ${[
+    ['المزاج',s.mood||'---'],
+    ['الوقت',s.time||'---'],
+    ['Uptime',s.uptime||'---'],
+    ['الذاكرة',(s.mem||0)+'/50 رسالة'],
+    ['CHAOS MODE',s.chaos?'🔴 نشط':'⚫ متوقف'],
+    ['BT Victims',(s.victims?.length||0)+' جهاز'],
+    ['WiFi Nets',(s.wifi?.length||0)+' شبكة'],
+    ['CONSOLE',s.console_online?'🟢 متصل':'🔴 offline'],
+  ].map(([k,v])=>`<div class="stat">${k}<span>${v}</span></div>`).join('')}
 </div>
-<script>
-let seq=-1,busy=false;
-const log=document.getElementById('log'),q=document.getElementById('q'),sb=document.getElementById('sb');
-function add(c,t){const d=document.createElement('div');d.className='m '+c;d.textContent=t;log.appendChild(d);log.scrollTop=1e9;return d}
-function sigColor(rssi){const p=Math.max(0,Math.min(100,(rssi+100)*2));return p>60?'#00cc44':p>30?'#ffdd00':'#ff3030'}
-function sigBar(rssi){const p=Math.max(0,Math.min(100,(rssi+100)*2));return `<div class="bar" style="width:${p*0.55}px;background:${sigColor(rssi)}"></div>`}
-function typeIcon(t){return t==1?'🍎':t==2?'🤖':t==3?'🪟':'📱'}
-async function st(){try{const r=await fetch('/api/state');if(!r.ok)return null;return await r.json()}catch{return null}}
-async function init(){
-  const s=await st();
-  if(s){seq=s.seq;updateUI(s);}
-  add('j','هلا بيك! JARVIS v4.0 GENESIS جاهز 😈\nجرب: نكتة | حقيقة | chaos | وضعي');
+<div class="card" style="text-align:center;display:flex;gap:8px;flex-wrap:wrap">
+  <a href="/settings" style="flex:1"><button class="g" style="width:100%">⚙️ الإعدادات</button></a>
+  <a href="/stats" style="flex:1"><button class="g" style="width:100%">📊 الإحصائيات</button></a>
+  <a href="/update" style="flex:1"><button class="pu" style="width:100%">🔄 OTA Update</button></a>
+</div>`;
 }
-function updateUI(s){
-  document.getElementById('chaos-banner').style.display=s.chaos?'block':'none';
-  // ضحايا
-  document.getElementById('vtc').textContent=s.victims?s.victims.length:0;
-  if(s.victims&&s.victims.length){
-    document.getElementById('victims').innerHTML=s.victims.slice(0,10).map(v=>
-      `<div class="victim">${sigBar(v.rssi)}${typeIcon(v.type)} ${v.name||v.addr} <span style="color:var(--d)">${v.rssi}dBm</span></div>`
-    ).join('');
-  }
-  // شبكات WiFi
-  document.getElementById('wfc').textContent=s.wifi?s.wifi.length:0;
-  if(s.wifi&&s.wifi.length){
-    document.getElementById('wifilist').innerHTML=s.wifi.slice(0,15).map(w=>
-      `<div class="wifi-row">${sigBar(w.rssi)}${w.enc?'🔒':'🔓'} <b>${w.ssid||'(hidden)'}</b> <span style="color:var(--d)">ch${w.ch} ${w.rssi}dBm</span></div>`
-    ).join('');
-  }
+
+// ── SSE connection ──
+let evtSrc=null;
+function connectSSE(){
+  if(evtSrc){evtSrc.close();}
+  evtSrc=new EventSource('/api/sse');
+  evtSrc.onopen=()=>{
+    document.getElementById('ssedot').className='sse-dot';
+    document.getElementById('ssestat').textContent='متصل';
+  };
+  evtSrc.onerror=()=>{
+    document.getElementById('ssedot').className='sse-dot disconn';
+    document.getElementById('ssestat').textContent='انقطع — يعيد الاتصال...';
+    setTimeout(connectSSE,4000);
+  };
+  evtSrc.addEventListener('state',e=>{
+    try{
+      const s=JSON.parse(e.data);
+      const prevSeq=seq;
+      state=s; seq=s.seq;
+      // تحديث حي بدون إعادة رسم كاملة
+      if(curTab==='chat'){
+        const cb=document.getElementById('cb');
+        if(cb) cb.style.display=s.chaos?'':'none';
+        // ظهر رد AI جديد
+        if(s.seq!==prevSeq&&!s.busy&&!s.error&&s.reply){
+          const w=document.getElementById('ai-typing');
+          if(w){w.remove();}
+          addMsg('j',s.reply);
+          busy=false;
+          const sb=document.getElementById('sb');
+          if(sb) sb.disabled=false;
+          const q=document.getElementById('q');
+          if(q) q.focus();
+        } else if(s.seq!==prevSeq&&s.error&&s.error.length){
+          const w=document.getElementById('ai-typing');
+          if(w){w.remove();}
+          addMsg('e','خطأ: '+s.error);
+          busy=false;
+          const sb=document.getElementById('sb');
+          if(sb) sb.disabled=false;
+        }
+      } else if(curTab==='victims'){
+        renderCurrent();
+      } else if(curTab==='wifi'){
+        renderCurrent();
+      } else if(curTab==='info'){
+        renderCurrent();
+      }
+    }catch(err){}
+  });
+  evtSrc.addEventListener('victim',e=>{
+    try{
+      const v=JSON.parse(e.data);
+      // أضفه للقائمة المحلية
+      if(!state.victims) state.victims=[];
+      const idx=state.victims.findIndex(x=>x.addr===v.addr);
+      if(idx>=0) state.victims[idx]={...state.victims[idx],...v};
+      else state.victims.push(v);
+      if(curTab==='victims') renderCurrent();
+    }catch{}
+  });
 }
+
+// ── Actions ──
 async function send(){
-  const t=q.value.trim();if(!t||busy)return;q.value='';
-  add('u',t);busy=true;sb.disabled=true;
+  const q=document.getElementById('q');
+  const sb=document.getElementById('sb');
+  if(!q||!sb) return;
+  const t=q.value.trim();
+  if(!t||busy) return;
+  q.value='';
+  addMsg('u',t);
+  busy=true; sb.disabled=true;
   const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'msg='+encodeURIComponent(t)});
-  if(r.status!=200){const w=add('e','مشغول — انتظر');setTimeout(()=>w.remove(),3000);busy=false;sb.disabled=false;return}
-  const w=add('j','... يفكر 🤔');const start=seq;
-  for(let i=0;i<150;i++){
-    await new Promise(x=>setTimeout(x,700));
-    const s=await st();
-    if(s&&s.seq!=start&&!s.busy){
-      seq=s.seq;updateUI(s);
-      if(s.error){w.className='m e';w.textContent='خطأ: '+s.error;}
-      else{w.textContent=s.reply||'(انظر الشاشة)';}
-      break;
-    }
+  if(r.status!==200){addMsg('e','مشغول — انتظر');busy=false;sb.disabled=false;return;}
+  // أضف رسالة انتظار
+  const log=document.getElementById('log');
+  if(log){
+    const w=document.createElement('div');
+    w.className='m j'; w.id='ai-typing'; w.textContent='... يفكر 🤔';
+    log.appendChild(w); log.scrollTop=1e9;
   }
-  busy=false;sb.disabled=false;q.focus();
 }
-q.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
-function mood(m){fetch('/api/mood?m='+m)}
-function say(){const t=document.getElementById('saytxt');if(t.value.trim())fetch('/api/say?t='+encodeURIComponent(t.value));t.value='';}
-async function chaos(on){await fetch('/api/chaos?on='+(on?'1':'0'));updateUI(await st()||{});}
+function mood(m){fetch('/api/mood?m='+m);}
+function say(){const t=document.getElementById('saytxt');if(t&&t.value.trim()){fetch('/api/say?t='+encodeURIComponent(t.value));t.value='';}}
+async function chaos(on){await fetch('/api/chaos?on='+(on?'1':'0'));}
 async function wifiScan(){
-  document.getElementById('wifilist').innerHTML='🔍 جاري المسح...';
+  if(curTab==='wifi'){
+    const wf=document.getElementById('wflist');
+    if(wf) wf.innerHTML='<div style="color:var(--d);padding:8px">🔍 جاري المسح...</div>';
+  }
   await fetch('/api/wifi_scan');
-  await new Promise(x=>setTimeout(x,5000));
-  const s=await st();if(s)updateUI(s);
 }
 async function setSpam(t){await fetch('/api/spam_type?t='+t);}
 async function clearMem(){if(confirm('مسح كل ذاكرة JARVIS؟'))await fetch('/api/clear_mem');}
-setInterval(async()=>{const s=await st();if(s)updateUI(s);},3500);
-init();
+async function deauth(bssid,ch){
+  if(!bssid)return;
+  await fetch('/api/deauth?bssid='+encodeURIComponent(bssid)+'&ch='+ch);
+}
+
+function afterRender(){
+  if(curTab==='chat'){
+    const q=document.getElementById('q');
+    if(q) q.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
+    const log=document.getElementById('log');
+    if(log) log.scrollTop=1e9;
+  }
+}
+
+// ── Init ──
+buildTabs(); renderCurrent();
+addMsg('j','هلا بيك! JARVIS v5.0 جاهز 😈\nجرب: نكتة | حقيقة | chaos | وضعي');
+connectSSE();
 </script></div></body></html>
 )HTML";
 
@@ -1445,8 +1805,33 @@ void setupRoutes(){
   server.on("/",HTTP_GET,[](){
     touch();
     if(apMode){ server.send(200,"text/html; charset=utf-8",settingsForm(true)); return; }
-    String h=FPSTR(PAGE_HEAD); h+=FPSTR(PAGE_CHAT);
+    String h=FPSTR(PAGE_HEAD); h+=FPSTR(PAGE_MAIN);
     server.send(200,"text/html; charset=utf-8",h);
+  });
+
+  // ─── SSE endpoint ─────────────────────────────────────────
+  server.on("/api/sse",HTTP_GET,[](){
+    touch();
+    // ابحث عن slot فارغ
+    int slot=-1;
+    for(int i=0;i<SSE_MAX_CLIENTS;i++){
+      if(!sseClients[i].active||!sseClients[i].client.connected()){slot=i;break;}
+    }
+    if(slot<0){server.send(503,"text/plain","Too many SSE clients");return;}
+    // أرسل headers بشكل يدوي لأن WebServer لا يدعم streaming
+    WiFiClient c=server.client();
+    c.print("HTTP/1.1 200 OK\r\n");
+    c.print("Content-Type: text/event-stream\r\n");
+    c.print("Cache-Control: no-cache\r\n");
+    c.print("Connection: keep-alive\r\n");
+    c.print("Access-Control-Allow-Origin: *\r\n");
+    c.print("\r\n");
+    // أرسل الحالة الحالية فوراً
+    sseClients[slot].client=c;
+    sseClients[slot].active=true;
+    sseClients[slot].lastPing=millis();
+    ssePushState(); // أرسل state أول مرة
+    // server.send مش مطلوب — الاتصال مفتوح
   });
   server.on("/settings",HTTP_GET,[](){
     server.send(200,"text/html; charset=utf-8",settingsForm(apMode));
@@ -1509,6 +1894,7 @@ void setupRoutes(){
       JsonObject v=va.add<JsonObject>();
       v["name"]=victims[i].name; v["addr"]=victims[i].addr;
       v["rssi"]=victims[i].rssi; v["type"]=victims[i].type;
+      v["vendor"]=macVendor(victims[i].addr);
     }
     // wifi
     JsonArray wa=d["wifi"].to<JsonArray>();
@@ -1801,6 +2187,9 @@ void loop(){
 
   // جمع WiFi scan results
   if(now-lastScanCollect>1000){ lastScanCollect=now; collectWifiScan(); }
+
+  // SSE loop — بث الحالة للمتصلين
+  sseLoop();
 
   // ping CONSOLE كل 30 ثانية
   if(cfgConsoleIP.length()&&now-lastConsolePingT>30000){
