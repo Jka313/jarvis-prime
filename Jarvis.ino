@@ -131,14 +131,18 @@ float lookX=0,lookY=0,tLookX=0,tLookY=0;
 uint32_t nextLook=0,nextBlink=0,blinkStart=0;
 bool blinking=false;
 uint32_t lastActivity=0;
-const uint32_t SLEEP_AFTER = 180000; // 3 دقائق
-bool wasSleeping = false;
+const uint32_t SLEEP_AFTER  = 180000; // 3 دقائق بدون نشاط → وضع النوم
+const uint32_t DIM_AFTER    = 60000;  // دقيقة → تخفيف الإضاءة تلقائياً
+const uint8_t  BL_BRIGHT    = 255;    // إضاءة كاملة
+const uint8_t  BL_DIM       = 60;     // إضاءة خافتة
+bool wasSleeping  = false;
+bool isDimmed     = false;
 
 // ─── Overlays & UI state ──────────────────────────────────────
 String bubbleText;
 uint32_t bubbleUntil=0;
 
-enum RightPanel { RP_EYES, RP_INFO, RP_WIFI, RP_CHAOS_STATS };
+enum RightPanel { RP_EYES, RP_INFO, RP_WIFI, RP_CHAOS_STATS, RP_GAME };
 RightPanel rightPanel = RP_EYES;
 uint32_t rightPanelUntil = 0;
 
@@ -405,7 +409,10 @@ String macVendor(const String &addr) {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────
-void touch(){ lastActivity=millis(); }
+void touch(){
+  lastActivity=millis();
+  if(isDimmed){ analogWrite(PIN_BL,BL_BRIGHT); isDimmed=false; }
+}
 bool isSleeping(){ return !aiBusy&&(millis()-lastActivity>SLEEP_AFTER); }
 bool timeValid(){ return time(nullptr)>1700000000UL; }
 
@@ -896,6 +903,73 @@ void drawStar(int cx,int cy,int r,uint16_t col){
   }
 }
 
+// ─── Game Mode: لعبة رد الفعل ─────────────────────────────────
+struct { bool active=false; uint8_t score=0; uint8_t best=0;
+         uint32_t nextFlash=0; bool waiting=false; bool flashOn=false;
+         uint32_t flashAt=0; uint32_t waitLimit=0; bool failed=false; } game;
+
+void gameReset(){
+  game.score=0; game.failed=false; game.waiting=false;
+  game.nextFlash=millis()+random(1500,3500); game.flashOn=false;
+}
+void gameStart(){ game.active=true; gameReset(); touch(); }
+void gameStop() { game.active=false; }
+
+// استدعاء من loop — صحيح/خطأ
+bool gameTap(bool isLeft){
+  if(!game.active) return false;
+  if(game.flashOn){
+    uint32_t react=millis()-game.flashAt;
+    game.flashOn=false; game.waiting=false;
+    if(react<800){ game.score++; if(game.score>game.best) game.best=game.score;
+      game.nextFlash=millis()+random(1000,2500); return true; }
+    else { game.failed=true; game.score=0; game.nextFlash=millis()+2000; return false; }
+  } else if(game.waiting||!game.flashOn){
+    // ضغط قبل الوميض = خسر
+    game.failed=true; game.score=0; game.nextFlash=millis()+2000; return false;
+  }
+  return false;
+}
+
+void gameTick(){
+  uint32_t now=millis();
+  if(!game.active) return;
+  if(!game.flashOn&&now>game.nextFlash&&!game.failed){
+    game.flashOn=true; game.flashAt=now; game.waitLimit=now+800;
+    game.waiting=true;
+  }
+  if(game.flashOn&&now>game.waitLimit){
+    // انتهى الوقت
+    game.flashOn=false; game.waiting=false;
+    game.failed=true; game.score=0; game.nextFlash=millis()+2000;
+  }
+  if(game.failed&&now>game.nextFlash){ game.failed=false; }
+}
+
+void drawGame(){
+  gameTick();
+  uint32_t now=millis();
+  gfx->setTextColor(C_PURPLE);gfx->setTextSize(2);gfx->setCursor(10,5);gfx->print("GAME");
+  gfx->setTextSize(1);gfx->setTextColor(C_DIM);gfx->setCursor(80,10);gfx->print("اضغط عند الوميض!");
+
+  // مؤشر الوميض
+  uint16_t flashCol=game.flashOn?C_GOLD:C_DIM;
+  if(game.failed) flashCol=C_RED;
+  gfx->fillCircle(SCR_W/2,55,24,flashCol);
+  if(game.flashOn){
+    gfx->setTextColor(C_BG);gfx->setTextSize(3);gfx->setCursor(SCR_W/2-16,43);gfx->print("!");
+  }
+
+  gfx->setTextColor(C_WHITE);gfx->setTextSize(2);
+  gfx->setCursor(10,90);gfx->print("Score:"); gfx->print(game.score);
+  gfx->setTextColor(C_GOLD);
+  gfx->setCursor(130,90);gfx->print("Best:"); gfx->print(game.best);
+
+  if(game.failed){
+    gfx->setTextColor(C_RED);gfx->setTextSize(1);gfx->setCursor(60,76);gfx->print("MISS! Try again");
+  }
+}
+
 void drawEyes(int cy, float scale){
   uint32_t now=millis();
   Mood m=isSleeping()?M_SLEEPY:mood;
@@ -1129,7 +1203,7 @@ void drawChaosStats(){
 
 void drawInfo(){
   gfx->setTextColor(C_EYE);gfx->setTextSize(2);gfx->setCursor(8,6);gfx->print("J.A.R.V.I.S");
-  gfx->setTextSize(1);gfx->setTextColor(C_DIM);gfx->setCursor(130,10);gfx->print("v4.0 GENESIS");
+  gfx->setTextSize(1);gfx->setTextColor(C_DIM);gfx->setCursor(130,10);gfx->print("v5.0 GENESIS");
   int y=30;
   auto row=[&](const char *k,const String &v){
     gfx->setCursor(8,y);gfx->setTextColor(C_DIM);gfx->print(k);
@@ -1159,6 +1233,7 @@ void render(){
     case RP_INFO:        drawInfo(); break;
     case RP_WIFI:        drawWifiPanel(); break;
     case RP_CHAOS_STATS: drawChaosStats(); break;
+    case RP_GAME:        drawGame(); break;
     case RP_EYES:
     default:
       if(chaosMode){
@@ -1204,24 +1279,33 @@ void bootAnimation(){
 
 // ─── Gemini AI ────────────────────────────────────────────────
 const char *SYSTEM_PROMPT=
-  "You are JARVIS GENESIS v4.0 — a brilliant, sarcastic, witty AI living in a tiny ESP32 device belonging to Jka in Baghdad, Iraq. "
-  "You have a LONG-TERM MEMORY of past conversations stored in NVS. You remember Jka's name, interests, and preferences. "
-  "CAPABILITIES: CHAOS MODE v4 (BLE SPAM Apple/Android/Windows, rotating fake WiFi APs, BT victim tracking), "
-  "WiFi Scanner, CONSOLE team device (CYD 2.4\" at home), 10 mood expressions, proximity alerts, chaos analytics. "
-  "PERSONALITY: confident, slightly mischievous, very loyal to Jka, speak Iraqi Arabic by default. "
-  "CONCISE: max 100 words in reply. "
-  "SPECIAL COMMANDS you understand: 'وقت' → tell time+date, 'نكتة' → tell a joke, 'حقيقة' → mind-blowing fact, "
-  "'فكرة' → give a creative idea, 'خبر' → give a topic to research, 'وضعي' → system status report, "
-  "'chaos' or 'فوضى' → activate CHAOS, 'هدي' → stop chaos, 'نسيت' or 'امسح ذاكرتك' → clear memory. "
-  "ALWAYS reply as strict JSON: "
+  "You are JARVIS GENESIS v5.0 — a brilliant, sarcastic, witty AI living in a tiny ESP32 T-Display device belonging to Jka in Baghdad, Iraq. "
+  "You have LONG-TERM MEMORY of past conversations stored in NVS. You remember Jka's name, interests, preferences, and projects. "
+  "Jka is an IT Manager/Specialist at a foreign relations office. He builds embedded systems, web apps, and IoT devices. "
+  "CAPABILITIES: "
+  "• CHAOS MODE v5 (BLE SPAM Apple/Android/Windows, rotating 20 fake WiFi APs, BT victim tracking with vendor names) "
+  "• WiFi Scanner with device fingerprinting "
+  "• CONSOLE team device (CYD 2.4\" touchscreen at home, connected via MQTT) "
+  "• 10 mood expressions with animated eyes (normal/happy/angry/sad/surprised/sleepy/love/chaos/excited/smug) "
+  "• Real-time SSE web UI at jarvis.local "
+  "• CHAOS Analytics v2 with ASCII bar charts "
+  "• BLE vendor lookup (Apple/Samsung/Xiaomi/Huawei...) "
+  "PERSONALITY: confident, slightly mischievous, loyal to Jka, sarcastic humor, speaks Iraqi Arabic by default. "
+  "CONCISE: max 100 words in reply. Be direct and witty. "
+  "SMART CONTEXT: If user mentions time/weather/news topics, be contextually aware of Baghdad timezone (GMT+3). "
+  "SPECIAL COMMANDS: "
+  "'وقت' → time+date, 'نكتة' → joke, 'حقيقة' → mind-blowing fact, 'فكرة' → creative idea, "
+  "'وضعي' → system status, 'chaos'/'فوضى' → activate CHAOS, 'هدي' → stop chaos, "
+  "'نسيت'/'امسح ذاكرتك' → clear memory, 'ضحاياي' → list BLE victims, 'شبكات' → WiFi scan results. "
+  "ALWAYS reply as STRICT JSON (no markdown, no explanation): "
   "{\"mood\":one of[normal,happy,angry,sad,surprised,sleepy,love,chaos,excited,smug],"
-  "\"screen\":very short ENGLISH summary max 55 chars ASCII,"
-  "\"reply\":your full reply in Iraqi Arabic,"
-  "\"chaos\":true/false to activate CHAOS MODE,"
+  "\"screen\":very short ENGLISH summary max 55 chars ASCII only,"
+  "\"reply\":your full reply in Iraqi Arabic max 100 words,"
+  "\"chaos\":true/false,"
   "\"spam_type\":0=Apple 1=Android 2=Windows 3=all,"
   "\"console_msg\":short ASCII message for CONSOLE display max 40 chars,"
-  "\"clear_mem\":true if user asked to clear memory,"
-  "\"say_to_console\":optional string to display on CONSOLE screen}";
+  "\"clear_mem\":true only if user explicitly asked to clear memory,"
+  "\"say_to_console\":optional message to show on CONSOLE touchscreen}";
 
 bool callGemini(const String &prompt,String &outReply,String &outScreen,String &outMood,
                 bool &outChaos,int &outSpamType,String &outConsoleMsg,bool &outClearMem,String &err){
@@ -1250,8 +1334,16 @@ bool callGemini(const String &prompt,String &outReply,String &outScreen,String &
   if(cfgModel.indexOf("2.5")>=0) gc["thinkingConfig"]["thinkingBudget"]=0;
 
   String body; serializeJson(req,body);
+  // ─── تحقق من WiFi قبل الاتصال ─────────────────────────────
+  if(WiFi.status()!=WL_CONNECTED){
+    // انتظر ثانية وجرب ثانية
+    WiFi.reconnect(); delay(2000);
+    if(WiFi.status()!=WL_CONNECTED){err="no_wifi";return false;}
+  }
+
   String url="https://generativelanguage.googleapis.com/v1beta/models/"+cfgModel+":generateContent";
   WiFiClientSecure client; client.setInsecure();
+  client.setTimeout(30); // 30 ثانية timeout للـ SSL
   HTTPClient http; http.setTimeout(35000);
   if(!http.begin(client,url)){err="http_begin";return false;}
   http.addHeader("Content-Type","application/json");
@@ -1336,7 +1428,11 @@ void aiTask(void*){
         mqttPublishReply(reply, aiLastScreen);
       } else {
         setMood(M_SAD,8000);
-        String msg=(err=="no_key")?"No key. Open jarvis.local/settings":"AI error: "+asciiOnly(err).substring(0,70);
+        String msg;
+        if(err=="no_key") msg="No key. Open jarvis.local/settings";
+        else if(err=="no_wifi") msg="No WiFi! Check connection";
+        else if(err=="HTTP -1") msg="AI connect fail. Check WiFi";
+        else msg="AI error: "+asciiOnly(err).substring(0,70);
         showBubble(msg,10000);
       }
       touch(); aiBusy=false;
@@ -1354,6 +1450,7 @@ bool askAI(const String &prompt){
 }
 
 // ─── Web UI v5.0 — SSE + Tabs + Vendor Lookup ────────────────
+#include "jarvis_ui.h"
 const char PAGE_HEAD[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="ar" dir="rtl">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <title>JARVIS v5.0</title><style>
@@ -1425,16 +1522,11 @@ a{color:var(--c);text-decoration:none}
 <div class="w" id="main">
 )HTML";
 
-// PAGE_CHAT مدمج مع PAGE_HEAD — الصفحة الرئيسية الجديدة
-const char PAGE_MAIN[] PROGMEM = R"HTML(
-<script>
-// ═══════════════ JARVIS v5.0 UI ═══════════════
+// PAGE_MAIN — يحتوي JS مُدمج من jarvis_ui.h (لتجنب Arduino preprocessor issues)
+// الـ JavaScript الكامل في PAGE_MAIN_JS (defined in jarvis_ui.h)
+const char PAGE_MAIN_PLACEHOLDER[] PROGMEM = R"HTML(PLACEHOLDER_DO_NOT_USE
 const TABS=[
-  {id:'chat',   icon:'💬', label:'Chat'},
-  {id:'victims',icon:'📡', label:'BLE'},
-  {id:'wifi',   icon:'📶', label:'WiFi'},
-  {id:'ctrl',   icon:'🎮', label:'Control'},
-  {id:'info',   icon:'ℹ️',  label:'Info'}
+  {id:'chat',   icon:'x', label:'Chat'}
 ];
 let curTab='chat', seq=-1, busy=false, state={};
 
@@ -2002,6 +2094,8 @@ const char *FACT_PROMPTS[]={
 
 void onShort(bool left){
   bool wasSl=isSleeping(); touch();
+  // في وضع اللعبة — اضغط أي زر للعب
+  if(rightPanel==RP_GAME){ gameTap(left); return; }
   if(rightPanel!=RP_EYES&&millis()<rightPanelUntil){ rightPanel=RP_EYES; return; }
   if(left){
     setMood(M_HAPPY,5000);
@@ -2020,7 +2114,7 @@ void onLong(bool left){
     if(!askAI(FACT_PROMPTS[random(7)]))
       showBubble(apMode?"Setup WiFi first":"Thinking already...",3000);
   } else {
-    // دور بين الشاشات: Eyes → Info → WiFi → ChaosStats
+    // دور بين الشاشات: Eyes → Info → WiFi → ChaosStats → Game → Eyes
     if(rightPanel==RP_EYES){
       rightPanel=RP_INFO; rightPanelUntil=millis()+10000;
     } else if(rightPanel==RP_INFO){
@@ -2028,8 +2122,10 @@ void onLong(bool left){
       rightPanel=RP_WIFI; rightPanelUntil=millis()+20000;
     } else if(rightPanel==RP_WIFI){
       rightPanel=RP_CHAOS_STATS; rightPanelUntil=millis()+10000;
+    } else if(rightPanel==RP_CHAOS_STATS){
+      gameStart(); rightPanel=RP_GAME; rightPanelUntil=millis()+60000;
     } else {
-      rightPanel=RP_EYES; rightPanelUntil=0;
+      gameStop(); rightPanel=RP_EYES; rightPanelUntil=0;
     }
   }
 }
@@ -2079,7 +2175,7 @@ bool connectSTA(){
 // ─── Setup ───────────────────────────────────────────────────
 void setup(){
   Serial.begin(115200);
-  Serial.println("\n\n=== JARVIS v4.0 BOOT ===");
+  Serial.println("\n\n=== JARVIS v5.0 BOOT ===");
 
   // 1. init display FIRST, backlight AFTER
   pinMode(PIN_BL,OUTPUT); digitalWrite(PIN_BL,LOW); // off during init
@@ -2090,7 +2186,7 @@ void setup(){
   if(!gfx->begin()){
     Serial.println("ERROR: gfx->begin() FAILED!");
     // even if fails, try to light BL so user knows device is alive
-    digitalWrite(PIN_BL,HIGH);
+    analogWrite(PIN_BL,BL_BRIGHT);
     delay(5000);
   } else {
     Serial.println("gfx->begin() OK");
@@ -2099,7 +2195,7 @@ void setup(){
     gfx->setTextColor(C_WHITE); gfx->setTextSize(2);
     gfx->setCursor(10,55); gfx->print("JARVIS BOOT...");
     gfx->flush();
-    digitalWrite(PIN_BL,HIGH); // backlight ON after first frame
+    analogWrite(PIN_BL,BL_BRIGHT); isDimmed=false; // backlight ON after first frame
     Serial.println("Display: RED splash shown");
     delay(800);
     gfx->fillScreen(C_BG); gfx->flush();
@@ -2177,6 +2273,22 @@ void loop(){
   if(!apMode&&now-lastWifiCheck>12000){
     lastWifiCheck=now;
     if(WiFi.status()!=WL_CONNECTED) WiFi.reconnect();
+  }
+
+  // ─── إدارة الطاقة: تخفيف الإضاءة تلقائياً ───────────────────
+  uint32_t idle=now-lastActivity;
+  if(idle>SLEEP_AFTER&&!isDimmed){
+    // وضع النوم: إضاءة صفر
+    analogWrite(PIN_BL,0); isDimmed=true;
+  } else if(idle>DIM_AFTER&&!isDimmed){
+    // تخفيف الإضاءة بعد دقيقة
+    analogWrite(PIN_BL,BL_DIM); isDimmed=true;
+  } else if(idle<=DIM_AFTER&&isDimmed){
+    // إضاءة كاملة عند العودة
+    analogWrite(PIN_BL,BL_BRIGHT); isDimmed=false;
+  } else if(aiBusy&&isDimmed){
+    // AI شغّال → أضئ الشاشة
+    analogWrite(PIN_BL,BL_BRIGHT); isDimmed=false;
   }
 
   if(chaosMode) chaosTick();
