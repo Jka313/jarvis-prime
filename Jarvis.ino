@@ -56,8 +56,10 @@
 #define SCR_W   240
 #define SCR_H   135
 
+// T-Display (ESP32-D0WDQ6): DC=16, CS=5, SCK=18, MOSI=19, RST=23
+// rotation=1 (landscape) → offsets: col1=40,row1=53, col2=40,row2=52
 Arduino_DataBus *bus  = new Arduino_ESP32SPI(16,5,18,19,GFX_NOT_DEFINED);
-Arduino_GFX   *panel = new Arduino_ST7789(bus,23,1,true,135,240,52,40,53,40);
+Arduino_GFX   *panel = new Arduino_ST7789(bus,23,1,true,135,240,40,53,40,52);
 Arduino_Canvas *gfx  = new Arduino_Canvas(240,135,panel);
 
 // ─── Colors (RGB565) ─────────────────────────────────────────
@@ -1691,12 +1693,31 @@ bool connectSTA(){
 // ─── Setup ───────────────────────────────────────────────────
 void setup(){
   Serial.begin(115200);
-  pinMode(PIN_BL,OUTPUT); digitalWrite(PIN_BL,HIGH);
+  Serial.println("\n\n=== JARVIS v4.0 BOOT ===");
+
+  // 1. init display FIRST, backlight AFTER
+  pinMode(PIN_BL,OUTPUT); digitalWrite(PIN_BL,LOW); // off during init
   pinMode(BTN_L,INPUT_PULLUP);
   pinMode(BTN_R,INPUT);
   randomSeed(esp_random());
 
-  gfx->begin(); gfx->fillScreen(C_BG); gfx->flush();
+  if(!gfx->begin()){
+    Serial.println("ERROR: gfx->begin() FAILED!");
+    // even if fails, try to light BL so user knows device is alive
+    digitalWrite(PIN_BL,HIGH);
+    delay(5000);
+  } else {
+    Serial.println("gfx->begin() OK");
+    // RED splash — proves display hardware works
+    gfx->fillScreen(C_RED);
+    gfx->setTextColor(C_WHITE); gfx->setTextSize(2);
+    gfx->setCursor(10,55); gfx->print("JARVIS BOOT...");
+    gfx->flush();
+    digitalWrite(PIN_BL,HIGH); // backlight ON after first frame
+    Serial.println("Display: RED splash shown");
+    delay(800);
+    gfx->fillScreen(C_BG); gfx->flush();
+  }
 
   prefs.begin("jarvis",false);
 
