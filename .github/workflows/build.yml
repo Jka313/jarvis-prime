@@ -41,7 +41,8 @@ jobs:
           # Arduino CLI يتطلب أن الـ .ino يكون داخل مجلد بنفس اسمه
           mkdir -p Jarvis
           cp Jarvis.ino Jarvis/Jarvis.ino
-          cp jarvis_ui.h Jarvis/jarvis_ui.h
+          # نسخ جميع ملفات .h المرتبطة بالسكيتش
+          for f in *.h; do [ -f "$f" ] && cp "$f" "Jarvis/$f" && echo "Copied: $f"; done
 
       - name: Inject API key from GitHub Secret
         env:
