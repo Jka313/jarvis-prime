@@ -7,7 +7,7 @@ on:
 
 jobs:
   # ═══════════════════════════════════════════════
-  #  JARVIS PRIME — T-Display S3 (ESP32-S3)
+  #  JARVIS PRIME — T-Display (ESP32 / D0WDQ6)
   # ═══════════════════════════════════════════════
   build-prime:
     runs-on: ubuntu-latest
@@ -57,7 +57,7 @@ jobs:
       - name: Build JARVIS PRIME
         run: |
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32s3:PartitionScheme=huge_app,FlashSize=16M \
+            --fqbn esp32:esp32:esp32:PartitionScheme=huge_app \
             --output-dir build-prime \
             --warnings all \
             Jarvis/ 2>&1 | tail -60
